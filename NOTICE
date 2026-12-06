@@ -1,0 +1,11 @@
+KD Box Dashboard
+Copyright 2026 the Crossbill authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+KD Box Dashboard is an independent tool from the Crossbill project. It is not affiliated with, endorsed by or
+supported by Goldshell, Start9, Mining Degen, Connor's Lab, Paperclip or Bitcoin Knots.
+
+It works alongside the kd-video800.sh BLAKE2b conversion script by Mining Degen
+(https://gist.github.com/miningdegen/7c4dea0a4fb28be2a50e886328a581f0), which runs on the miner. No part of
+that script is included here: the dashboard only runs its status, stop and resume commands over SSH.
