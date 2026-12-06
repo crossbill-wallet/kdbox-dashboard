@@ -1,0 +1,158 @@
+<p align="center">
+  <img src="icon.png" alt="KD Box Dashboard" width="21%">
+</p>
+
+# KD Box Dashboard
+
+A web dashboard for original Goldshell KD Box miners converted to mine BLAKE2b (XBT).
+
+One Python file and the OpenSSH client. Run it on your own computer, or install it on StartOS from the
+Crossbill registry and reach it from anywhere through Tor.
+
+## Why it exists
+
+The original Goldshell KD Box was built for Kadena (BLAKE2s). Since late October 2026 it can mine BLAKE2b
+with the `kd-video800.sh` script by Mining Degen, which pauses the stock Goldshell controller and starts the
+miner's built-in engine in BLAKE2b mode.
+
+That conversion costs you the Goldshell dashboard: it no longer shows or controls mining. After it, the only
+way to see what a box is doing is to open SSH and paste a status command. With several boxes, or when you just
+want to glance at temperatures, that gets old fast.
+
+This dashboard puts a page back. It signs in to each miner over SSH every ten seconds, runs the same status
+queries the script uses, and shows:
+
+- Hashrate now and on average, with a one-hour graph
+- Accepted and rejected shares, and hardware errors
+- Chip temperatures and fan speeds, with a warning colour when they need a look
+- Uptime, pool and worker, and the script's log
+- Safety stops, with the reason the script recorded
+- Stop, Resume, and Clear fault and restart buttons
+- Totals across every miner: total hashrate, miners mining, accepted shares, hottest chip
+
+It changes nothing on a miner except through those three buttons, which run the script's own `stop` and
+`resume` commands.
+
+## Compatibility
+
+| Requirement       | Detail                                                                                                   |
+| ----------------- | -------------------------------------------------------------------------------------------------------- |
+| Model             | **Original Goldshell KD Box (1.6 TH/s) only**                                                            |
+| Conversion script | `kd-video800.sh` by Mining Degen, installed in `/mnt/config`                                             |
+| Access            | Root SSH with a password                                                                                 |
+| Miner tools       | `/usr/bin/intminer` and `/usr/bin/intminer-rpc` (stock on firmware that allows root SSH)                |
+
+Conversion script: https://gist.github.com/miningdegen/7c4dea0a4fb28be2a50e886328a581f0
+
+**Not compatible:** the KD Box Pro, KD Box II, KD Lite, KD5, KD6, KD Max, or any other model. Those either
+cannot hash BLAKE2b or do not run this script. A KD Box converted with another tool that installs its own web
+dashboard does not need this one.
+
+The status reading was checked against four original KD Boxes on the script, mining to a Datum gateway.
+
+## On StartOS
+
+Install **KD Box Dashboard** from the Crossbill registry (`https://start9.crossbillwallet.com`). Run **Set
+Password**, start the service, open its **Web UI** and sign in, then add each miner by its IP address and root
+SSH password. The Web UI's onion address reaches it through Tor from anywhere. The package lives at
+[crossbill-wallet/kdbox-dashboard-startos](https://github.com/crossbill-wallet/kdbox-dashboard-startos).
+
+## On your own computer
+
+Needs Python 3.8 or later and the OpenSSH client 8.4 or later. Both come with macOS once Apple's command line
+tools are installed (`xcode-select --install`). No pip packages.
+
+See it with fake data first, no miner needed:
+
+```
+python3 kdbox_dashboard.py --demo
+```
+
+Run it for real:
+
+```
+python3 kdbox_dashboard.py
+```
+
+Your browser opens at http://127.0.0.1:8765. Use **Add a miner** with the miner's IP address and SSH
+password. Press Control-C in the terminal to quit.
+
+To start it at login on macOS and keep it running:
+
+```
+sh install_autostart_macos.sh
+```
+
+Run the same command again to update an earlier install; your miners are kept. To undo it:
+
+```
+sh uninstall_autostart_macos.sh
+```
+
+If miners show as unreachable only when it starts at login, macOS is blocking local network access for
+background Python. Allow Python under System Settings, Privacy & Security, Local Network.
+
+## When a miner's IP address changes
+
+Routers hand out addresses again after a power cut, so a box can come back at a new one. Choose **Edit** on its
+card, enter the new address and save; leave the password blank to keep the saved one. The box's saved SSH key
+stays valid, because keys are kept per miner rather than per address. A DHCP reservation in your router stops
+it happening at all.
+
+If you reset or replaced a box, its SSH key changes and the card says so. Choose **Edit**, tick **Forget saved
+SSH key**, and save.
+
+## Settings
+
+| Variable         | Default              | What it does                                    |
+| ---------------- | -------------------- | ----------------------------------------------- |
+| `KDBOX_HOST`     | `127.0.0.1`          | Address to listen on                            |
+| `KDBOX_PORT`     | `8765`               | Port to listen on                               |
+| `KDBOX_DATA_DIR` | `~/.kdbox-dashboard` | Miners, their SSH keys, and the password hash   |
+| `KDBOX_SSH`      | `ssh`                | The ssh client to run                           |
+
+## Password
+
+Listening only on 127.0.0.1 with no password set, the page is open to that computer, and to nothing else.
+
+On any other address it shows nothing until a password is set:
+
+```
+python3 kdbox_dashboard.py set-password
+```
+
+That asks for the password on the next line (eight characters or more). Setting a new one signs out every
+session at once, with no restart. StartOS runs the same command from its Set Password action.
+
+## What it runs on a miner
+
+Every 10 seconds, one SSH session per miner runs:
+
+- `intminer-rpc summary` and `intminer-rpc devs` (hashrate, shares, temperatures, fans)
+- `tail` of `/mnt/config/kd-video800.log`
+- reads of `kd-video800.fault`, `kd-video800.disabled` and `kd-video800.json`
+
+| Button                  | Command on the miner                                |
+| ----------------------- | --------------------------------------------------- |
+| Stop                    | `sh /mnt/config/kd-video800.sh stop`                |
+| Resume                  | `sh /mnt/config/kd-video800.sh resume`              |
+| Clear fault and restart | removes `kd-video800.fault`, then `resume`          |
+
+Old miner firmware often offers only legacy SSH algorithms. When a connection fails for that reason, the
+dashboard turns on only the algorithms that miner offers, for that miner only.
+
+## Safety
+
+This is a monitor, not a safety system. Protection against overheating comes from the conversion script's own
+watchdog on the miner, which its author describes as not fully verified. That watchdog stops mining at 84 C, on
+slow fans above 60 C, or on missing sensor data. After a safety stop the miner stays off, across reboots too,
+until the fault is cleared.
+
+Do not use **Clear fault and restart** until you have looked at the fans and airflow in person.
+
+See [SECURITY.md](SECURITY.md) for what the dashboard stores and how it guards it.
+
+## License
+
+Apache 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Not affiliated with Goldshell or with the
+conversion script's author.
