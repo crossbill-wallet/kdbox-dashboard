@@ -21,10 +21,17 @@ Settings, from environment variables:
   KDBOX_PORT      port to listen on        default 8765
   KDBOX_DATA_DIR  miners, keys, password   default ~/.kdbox-dashboard
   KDBOX_SSH       ssh client to run        default ssh
+  KDBOX_ADDRESSES the dashboard's .onion address(es), comma separated, put
+                  in pairing codes so Crossbill can reach it over Tor. On
+                  StartOS the package sets it.
 
 Listening on 127.0.0.1 with no password set, the dashboard is open to this
 computer only. On any other address it refuses to show anything until a
 password is set.
+
+Crossbill Wallet pairs with the dashboard (Pair Crossbill on the page) and
+reads it over its own API under /api/mining/v1/, with a key the dashboard
+can revoke at any time.
 
 Python standard library only. Needs the OpenSSH client, 8.4 or later.
 """
@@ -48,7 +55,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 ARGS = sys.argv[1:]
 DEMO = "--demo" in ARGS
@@ -59,15 +66,19 @@ PORT = int(os.environ.get("KDBOX_PORT", "8765"))
 DATA = os.path.abspath(os.path.expanduser(os.environ.get("KDBOX_DATA_DIR", "~/.kdbox-dashboard")))
 SSH = os.environ.get("KDBOX_SSH", "ssh")
 LOOPBACK = HOST in ("127.0.0.1", "localhost", "::1")
+ADDRESSES = [a.strip().rstrip("/") for a in os.environ.get("KDBOX_ADDRESSES", "").split(",") if a.strip()]
 
 POLL_SECONDS = 10
 HISTORY_POINTS = 360  # one hour at 10 s
 SESSION_SECONDS = 30 * 24 * 3600
 COOKIE = "kdbox_session"
 PBKDF2_ITERATIONS = 600_000
+PAIR_CODE_SECONDS = 600
+MAX_DEVICES = 20
 
 MINERS_FILE = os.path.join(DATA, "miners.json")
 AUTH_FILE = os.path.join(DATA, "auth.json")
+DEVICES_FILE = os.path.join(DATA, "devices.json")
 KEYS_DIR = os.path.join(DATA, "host-keys")
 ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
 
@@ -95,6 +106,8 @@ history = {}         # id -> deque of [timestamp, GH/s]
 ssh_extra = {}       # id -> {ssh option: set(algorithms)}
 wake = threading.Event()
 login_lock = threading.Lock()
+devices = []         # dicts: id, label, key_hash, paired, seen (Crossbill apps paired with this dashboard)
+pair_codes = {}      # one-time code -> expiry (unix seconds)
 ASKPASS = None
 
 
@@ -128,6 +141,20 @@ def load_miners():
 
 def save_miners():
     write_json(MINERS_FILE, miners)
+
+
+def load_devices():
+    global devices
+    try:
+        with open(DEVICES_FILE) as f:
+            data = json.load(f)
+        devices = [d for d in data if isinstance(d, dict) and d.get("id") and d.get("key_hash")]
+    except (OSError, ValueError):
+        devices = []
+
+
+def save_devices():
+    write_json(DEVICES_FILE, devices)
 
 
 def safe_id(m):
@@ -246,6 +273,324 @@ def session_valid(token):
     want = hmac.new(secret.encode(), ("kdbox-session|" + issued).encode(), hashlib.sha256).hexdigest()
     age = time.time() - int(issued)
     return hmac.compare_digest(sig, want) and -300 < age < SESSION_SECONDS
+
+
+# ------------------------------------------------------------------ pairing
+# Crossbill pairs once with a code from the dashboard page, and from then on
+# sends a key of its own with each call. Only the key's hash is kept here.
+
+def key_hash(key):
+    return hashlib.sha256(("kdbox-device|" + key).encode()).hexdigest()
+
+
+def pairing_urls(origin):
+    """Where Crossbill can reach this dashboard: its onions, then the page's own address if it's one."""
+    urls = [a for a in ADDRESSES if re.match(r"^https?://[a-z2-7]{56}\.onion(:\d+)?$", a)]
+    origin = str(origin or "").rstrip("/")
+    if re.match(r"^https?://[a-z2-7]{56}\.onion(:\d+)?$", origin) and origin not in urls:
+        urls.append(origin)
+    return urls
+
+
+def new_pair_code(origin):
+    now = time.time()
+    code = secrets.token_urlsafe(18)
+    with lock:
+        for c in [c for c, exp in pair_codes.items() if exp < now]:
+            del pair_codes[c]
+        pair_codes[code] = now + PAIR_CODE_SECONDS
+    urls = pairing_urls(origin)
+    payload = {"v": 1, "kind": "kdbox", "urls": urls, "code": code, "exp": int((now + PAIR_CODE_SECONDS) * 1000)}
+    text = "kdbox://pair?c=" + _b64(json.dumps(payload, separators=(",", ":")).encode())
+    return {"text": text, "svg": qr_svg(text), "expires": payload["exp"], "urls": urls}
+
+
+def take_pair_code(code):
+    """Uses up a pairing code. True if it was a live one."""
+    now = time.time()
+    with lock:
+        match = None
+        for c, exp in pair_codes.items():
+            if hmac.compare_digest(c.encode(), str(code).encode()):
+                match = (c, exp)
+        if not match:
+            return False
+        del pair_codes[match[0]]
+        return match[1] >= now
+
+
+def pair_device(label):
+    key = secrets.token_urlsafe(32)
+    label = re.sub(r"[\x00-\x1f]", "", str(label or "")).strip()[:40] or "Crossbill"
+    d = {"id": secrets.token_hex(6), "label": label, "key_hash": key_hash(key),
+         "paired": int(time.time()), "seen": int(time.time())}
+    with lock:
+        devices.append(d)
+        while len(devices) > MAX_DEVICES:
+            devices.pop(0)
+        save_devices()
+    return d, key
+
+
+def device_for(header):
+    """The paired device whose key is in an Authorization header, or None."""
+    if not header.startswith("Bearer "):
+        return None
+    want = key_hash(header[7:].strip())
+    now = int(time.time())
+    with lock:
+        for d in devices:
+            if hmac.compare_digest(d["key_hash"], want):
+                if now - d.get("seen", 0) > 600:
+                    d["seen"] = now
+                    save_devices()
+                return d
+    return None
+
+
+def device_list():
+    with lock:
+        return [{"id": d["id"], "label": d["label"], "paired": d.get("paired"), "seen": d.get("seen")} for d in devices]
+
+
+# ---------------------------------------------------------------------- qr
+# A QR code encoder (byte mode, error correction level M), enough for a pairing
+# code. Standard library only. Follows ISO/IEC 18004 as Project Nayuki's
+# reference implementation lays it out.
+
+_QR_ECC_PER_BLOCK_M = (None, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26,
+                       26, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28)
+_QR_BLOCKS_M = (None, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16,
+                17, 17, 18, 20, 21, 23, 25, 26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49)
+
+
+def _qr_raw_modules(ver):
+    n = (16 * ver + 128) * ver + 64
+    if ver >= 2:
+        align = ver // 7 + 2
+        n -= (25 * align - 10) * align - 55
+        if ver >= 7:
+            n -= 36
+    return n
+
+
+def _qr_data_codewords(ver):
+    return _qr_raw_modules(ver) // 8 - _QR_ECC_PER_BLOCK_M[ver] * _QR_BLOCKS_M[ver]
+
+
+def _gf_mul(x, y):
+    z = 0
+    for i in reversed(range(8)):
+        z = (z << 1) ^ ((z >> 7) * 0x11D)
+        z ^= ((y >> i) & 1) * x
+    return z
+
+
+def _rs_divisor(degree):
+    result = [0] * (degree - 1) + [1]
+    root = 1
+    for _ in range(degree):
+        for j in range(degree):
+            result[j] = _gf_mul(result[j], root)
+            if j + 1 < degree:
+                result[j] ^= result[j + 1]
+        root = _gf_mul(root, 0x02)
+    return result
+
+
+def _rs_remainder(data, divisor):
+    result = [0] * len(divisor)
+    for b in data:
+        factor = b ^ result.pop(0)
+        result.append(0)
+        for i, coef in enumerate(divisor):
+            result[i] ^= _gf_mul(coef, factor)
+    return result
+
+
+def qr_matrix(text):
+    """The QR code for text as rows of booleans (True is dark), without the quiet zone."""
+    data = text.encode("utf-8")
+    for ver in range(1, 41):
+        count_bits = 8 if ver < 10 else 16
+        if 4 + count_bits + 8 * len(data) <= _qr_data_codewords(ver) * 8:
+            break
+    else:
+        raise ValueError("too long for a QR code")
+    capacity = _qr_data_codewords(ver)
+    bits = []
+
+    def put(value, n):
+        bits.extend((value >> i) & 1 for i in reversed(range(n)))
+
+    put(0b0100, 4)
+    put(len(data), count_bits)
+    for b in data:
+        put(b, 8)
+    put(0, min(4, capacity * 8 - len(bits)))
+    put(0, -len(bits) % 8)
+    pad = 0xEC
+    while len(bits) < capacity * 8:
+        put(pad, 8)
+        pad ^= 0xEC ^ 0x11
+    words = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+
+    # Error correction, in blocks, interleaved
+    blocks_n, ecc_len = _QR_BLOCKS_M[ver], _QR_ECC_PER_BLOCK_M[ver]
+    raw = _qr_raw_modules(ver) // 8
+    short_n = blocks_n - raw % blocks_n
+    short_len = raw // blocks_n
+    div = _rs_divisor(ecc_len)
+    blocks, k = [], 0
+    for i in range(blocks_n):
+        n = short_len - ecc_len + (0 if i < short_n else 1)
+        dat = words[k:k + n]
+        k += n
+        ecc = _rs_remainder(dat, div)
+        if i < short_n:
+            dat.append(0)
+        blocks.append(dat + ecc)
+    codewords = []
+    for i in range(len(blocks[0])):
+        for j, blk in enumerate(blocks):
+            if i != short_len - ecc_len or j >= short_n:
+                codewords.append(blk[i])
+
+    size = ver * 4 + 17
+    mod = [[False] * size for _ in range(size)]
+    fn = [[False] * size for _ in range(size)]
+
+    def setf(x, y, dark):
+        mod[y][x] = dark
+        fn[y][x] = True
+
+    for i in range(size):
+        setf(6, i, i % 2 == 0)
+        setf(i, 6, i % 2 == 0)
+    for cx, cy in ((3, 3), (size - 4, 3), (3, size - 4)):
+        for dy in range(-4, 5):
+            for dx in range(-4, 5):
+                x, y = cx + dx, cy + dy
+                if 0 <= x < size and 0 <= y < size:
+                    setf(x, y, max(abs(dx), abs(dy)) not in (2, 4))
+    if ver > 1:
+        na = ver // 7 + 2
+        step = (ver * 8 + na * 3 + 5) // (na * 4 - 4) * 2
+        pos = [6] + sorted(size - 7 - i * step for i in range(na - 1))
+        last = len(pos) - 1
+        for i, px in enumerate(pos):
+            for j, py in enumerate(pos):
+                if (i, j) in ((0, 0), (0, last), (last, 0)):
+                    continue
+                for dy in range(-2, 3):
+                    for dx in range(-2, 3):
+                        setf(px + dx, py + dy, max(abs(dx), abs(dy)) != 1)
+
+    def draw_format(mask):
+        d = mask  # level M's format bits are 00
+        rem = d
+        for _ in range(10):
+            rem = (rem << 1) ^ ((rem >> 9) * 0x537)
+        f = (d << 10 | rem) ^ 0x5412
+        b = lambda i: (f >> i) & 1 == 1
+        for i in range(6):
+            setf(8, i, b(i))
+        setf(8, 7, b(6))
+        setf(8, 8, b(7))
+        setf(7, 8, b(8))
+        for i in range(9, 15):
+            setf(14 - i, 8, b(i))
+        for i in range(8):
+            setf(size - 1 - i, 8, b(i))
+        for i in range(8, 15):
+            setf(8, size - 15 + i, b(i))
+        setf(8, size - 8, True)
+
+    draw_format(0)
+    if ver >= 7:
+        rem = ver
+        for _ in range(12):
+            rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+        v = ver << 12 | rem
+        for i in range(18):
+            dark = (v >> i) & 1 == 1
+            a, b2 = size - 11 + i % 3, i // 3
+            setf(a, b2, dark)
+            setf(b2, a, dark)
+
+    i = 0
+    right = size - 1
+    while right >= 1:
+        if right == 6:
+            right = 5
+        for vert in range(size):
+            for j in range(2):
+                x = right - j
+                y = size - 1 - vert if (right + 1) & 2 == 0 else vert
+                if not fn[y][x] and i < len(codewords) * 8:
+                    mod[y][x] = (codewords[i >> 3] >> (7 - (i & 7))) & 1 == 1
+                    i += 1
+        right -= 2
+
+    masks = (lambda x, y: (x + y) % 2 == 0, lambda x, y: y % 2 == 0, lambda x, y: x % 3 == 0,
+             lambda x, y: (x + y) % 3 == 0, lambda x, y: (x // 3 + y // 2) % 2 == 0,
+             lambda x, y: x * y % 2 + x * y % 3 == 0, lambda x, y: (x * y % 2 + x * y % 3) % 2 == 0,
+             lambda x, y: ((x + y) % 2 + x * y % 3) % 2 == 0)
+
+    def apply(m):
+        for y in range(size):
+            for x in range(size):
+                if not fn[y][x] and masks[m](x, y):
+                    mod[y][x] = not mod[y][x]
+
+    def penalty():
+        score = 0
+        lines = [row for row in mod] + [[mod[y][x] for y in range(size)] for x in range(size)]
+        finder = ("10111010000", "00001011101")
+        for line in lines:
+            run, prev = 0, None
+            for c in line:
+                if c == prev:
+                    run += 1
+                else:
+                    if run >= 5:
+                        score += run - 2
+                    run, prev = 1, c
+            if run >= 5:
+                score += run - 2
+            s = "".join("1" if c else "0" for c in line)
+            for pat in finder:
+                score += 40 * s.count(pat)
+        for y in range(size - 1):
+            for x in range(size - 1):
+                c = mod[y][x]
+                if c == mod[y][x + 1] == mod[y + 1][x] == mod[y + 1][x + 1]:
+                    score += 3
+        dark = sum(sum(r) for r in mod)
+        total = size * size
+        score += (abs(dark * 20 - total * 10) + total - 1) // total * 10 - 10 if dark * 20 != total * 10 else 0
+        return score
+
+    best, best_score = 0, None
+    for m in range(8):
+        apply(m)
+        draw_format(m)
+        s = penalty()
+        if best_score is None or s < best_score:
+            best, best_score = m, s
+        apply(m)  # undo
+    apply(best)
+    draw_format(best)
+    return mod
+
+
+def qr_svg(text, dark="#000000", light="#ffffff"):
+    """The QR code for text as an SVG, with the four-module quiet zone."""
+    m = qr_matrix(text)
+    n = len(m) + 8
+    path = "".join("M%d %dh1v1h-1z" % (x + 4, y + 4) for y, row in enumerate(m) for x, c in enumerate(row) if c)
+    return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" shape-rendering="crispEdges">'
+            '<rect width="%d" height="%d" fill="%s"/><path d="%s" fill="%s"/></svg>' % (n, n, n, n, light, path, dark))
 
 
 # ---------------------------------------------------------------------- ssh
@@ -581,6 +926,33 @@ def clean_miner(body, existing=None):
     return fields, None
 
 
+def run_action(miner_id, action):
+    """Stop, resume or clear a safety stop on one miner. Returns (http status, answer)."""
+    with lock:
+        m = next((dict(x) for x in miners if x["id"] == miner_id), None)
+    cmd = ACTIONS.get(action)
+    if not m or not cmd:
+        return 400, {"error": "unknown miner or action"}
+    if DEMO:
+        return 200, {"ok": True, "output": "demo mode: nothing was sent"}
+    ok, out, err = run_ssh(m, cmd + "; echo @@END", timeout=30)
+    wake.set()
+    return 200, {"ok": ok, "output": out.replace("@@END", "").strip(), "error": err}
+
+
+def crossbill_status():
+    """What Crossbill's Mining tab shows: the totals and each miner, without SSH details or raw output."""
+    keep = ("state", "fault", "error", "hash_now", "hash_avg", "accepted", "rejected", "hw_errors",
+            "elapsed", "temps", "fans", "pool", "worker", "checked")
+    with lock:
+        items = [{
+            "id": m["id"], "name": m["name"], "host": m["host"],
+            "status": {k: v for k, v in latest.get(m["id"], {"state": "pending"}).items() if k in keep},
+            "history": list(history.get(m["id"], []))[-60:],
+        } for m in miners]
+    return {"version": VERSION, "demo": DEMO, "poll": POLL_SECONDS, "summary": summary(), "miners": items}
+
+
 # ---------------------------------------------------------------------- web
 
 class Handler(BaseHTTPRequestHandler):
@@ -668,6 +1040,14 @@ class Handler(BaseHTTPRequestHandler):
             if not self.authed():
                 return self.json(401, {"error": "sign in"})
             return self.json(200, snapshot())
+        if path == "/api/devices":
+            if not self.authed():
+                return self.json(401, {"error": "sign in"})
+            return self.json(200, {"devices": device_list()})
+        if path == "/api/mining/v1/status":
+            if not device_for(self.headers.get("Authorization", "")):
+                return self.json(401, {"error": "This app is no longer paired with the dashboard.", "code": "unpaired"})
+            return self.json(200, crossbill_status())
         self.send(404, b"{}")
 
     # POST -----------------------------------------------------------------
@@ -677,6 +1057,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.login()
         if path == "/logout":
             return self.redirect("/", {"Set-Cookie": COOKIE + "=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"})
+        if path.startswith("/api/mining/v1/"):
+            return self.crossbill(path)
 
         # API: signed in, and a header a cross-site form cannot send.
         if not self.authed():
@@ -734,17 +1116,46 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, {"ok": True})
 
         if path == "/api/action":
-            with lock:
-                m = next((dict(x) for x in miners if x["id"] == body.get("id")), None)
-            cmd = ACTIONS.get(body.get("action"))
-            if not m or not cmd:
-                return self.json(400, {"error": "unknown miner or action"})
-            if DEMO:
-                return self.json(200, {"ok": True, "output": "demo mode: nothing was sent"})
-            ok, out, err = run_ssh(m, cmd + "; echo @@END", timeout=30)
-            wake.set()
-            return self.json(200, {"ok": ok, "output": out.replace("@@END", "").strip(), "error": err})
+            return self.json(*run_action(body.get("id"), body.get("action")))
 
+        if path == "/api/pair-code":
+            return self.json(200, new_pair_code(body.get("origin")))
+
+        if path == "/api/devices/remove":
+            with lock:
+                devices[:] = [d for d in devices if d["id"] != body.get("id")]
+                save_devices()
+            return self.json(200, {"ok": True})
+
+        self.send(404, b"{}")
+
+    def crossbill(self, path):
+        """Crossbill's API: pair with a code from the page, then a key of its own."""
+        raw = self.read_body()
+        try:
+            body = json.loads(raw or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            return self.json(400, {"error": "bad request"})
+        if path == "/api/mining/v1/pair":
+            if not take_pair_code(body.get("code", "")):
+                with login_lock:  # one guess at a time, slowly
+                    time.sleep(1)
+                return self.json(403, {"error": "That pairing code is used up or out of date. Make a new one in the dashboard.",
+                                       "code": "bad-code"})
+            d, key = pair_device(body.get("label"))
+            return self.json(200, {"key": key, "device_id": d["id"], "version": VERSION})
+        device = device_for(self.headers.get("Authorization", ""))
+        if not device:
+            return self.json(401, {"error": "This app is no longer paired with the dashboard.", "code": "unpaired"})
+        if path == "/api/mining/v1/action":
+            return self.json(*run_action(body.get("id"), body.get("action")))
+        if path == "/api/mining/v1/unpair":
+            with lock:
+                devices[:] = [d for d in devices if d["id"] != device["id"]]
+                save_devices()
+            return self.json(200, {"ok": True})
         self.send(404, b"{}")
 
     def login(self):
@@ -776,6 +1187,7 @@ STYLE = r"""
 --ember:#e86a53;--ember-wash:#3b211c;--eye:#4fd5e8;--eye-wash:#13333a;--field:#20272b;--chart-fill:#e8ecee12;
 --btn:#e8ecee;--on-btn:#111517;color-scheme:dark}}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--ash);color:var(--ink);font:16px/1.45 var(--sans)}
 .mute{color:var(--slate)}.small{font-size:13px}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;border:0;border-radius:12px;padding:9px 14px;
@@ -833,6 +1245,7 @@ PAGE = r"""<!doctype html>
 .top{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .top img{width:34px;height:34px}.top h1{font-size:18px;margin:0;font-weight:700}
 .top .sp{flex:1}.dim{color:var(--on-band-dim)}
+.top .btn{min-height:34px;padding:6px 12px}.top form{display:block}
 .tag{font-size:11px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;padding:3px 9px;border-radius:99px;border:1px solid #ffffff38;color:var(--on-band-dim)}
 .total{margin-top:22px;display:flex;align-items:flex-end;gap:28px;flex-wrap:wrap}
 .big{font-size:40px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
@@ -869,10 +1282,19 @@ max-height:220px;white-space:pre-wrap;word-break:break-word;margin:8px 0 0}
 form{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;align-items:end}
 .check{flex-direction:row;align-items:center;gap:8px;color:var(--ink);font-size:14px}.check input{width:auto}
 #msg{color:var(--ember);font-size:14px;font-weight:600;min-height:18px}
+#apps{margin-top:16px}.app{display:flex;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--rule)}
+.app:first-child{border-top:0}.app .sp{flex:1}
+.scrim{position:fixed;inset:0;background:#000000a6;display:flex;align-items:center;justify-content:center;padding:20px;z-index:9}
+.sheet{background:var(--paper);border-radius:18px;padding:22px;width:100%;max-width:420px;display:flex;flex-direction:column;gap:12px}
+.sheet h2{font-size:19px;margin:0}.qr{background:#fff;border-radius:12px;padding:8px;width:100%;max-width:300px;align-self:center}
+.qr svg{display:block;width:100%;height:auto}
+textarea{font:12px/1.4 var(--mono);padding:8px;border-radius:10px;border:1px solid var(--rule);background:var(--field);
+color:var(--ink);width:100%;height:72px;resize:none;word-break:break-all}
 </style></head><body>
 <div class="band"><div class="in">
   <div class="top"><img src="/icon.png" alt=""><h1>KD Box Dashboard</h1><span class="dim small">BLAKE2b / XBT</span>
     <span class="sp"></span><span id="demo" class="tag" hidden>Demo data</span><span id="tick" class="dim small"></span>
+    <button class="btn band" type="button" id="pairbtn">Pair Crossbill</button>
     <form id="out" method="post" action="/logout" hidden><button class="btn band" type="submit">Sign out</button></form></div>
   <div class="total" id="totals"></div>
 </div></div>
@@ -893,7 +1315,23 @@ form{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:1
   <div id="msg"></div>
   <div class="mute small">SSH passwords stay on this server. Version __VERSION__.</div>
 </div>
+<div class="card" id="apps">
+  <div class="head"><h2>Crossbill Wallet</h2></div>
+  <div class="mute small">Crossbill's Mining tab shows these miners and can stop and resume them. Pair it with the
+    Pair Crossbill button at the top. Removing an app here cuts it off at once.</div>
+  <div id="applist"></div>
+</div>
 </main>
+<div class="scrim" id="pairbox" hidden><div class="sheet" role="dialog" aria-labelledby="pairtitle">
+  <h2 id="pairtitle">Pair Crossbill</h2>
+  <div class="mute small">In Crossbill, open the Mining tab and tap Pair, then scan this code. It works once, for 10 minutes.</div>
+  <div class="qr" id="pairqr"></div>
+  <div id="pairwarn" class="note soft" hidden></div>
+  <label>Or copy the code into Crossbill<textarea id="pairtext" readonly></textarea></label>
+  <div class="row"><button class="btn secondary" type="button" id="paircopy">Copy</button>
+    <span class="mute small" id="pairexp" style="margin-left:auto"></span>
+    <button class="btn primary" type="button" id="pairdone">Done</button></div>
+</div></div>
 <script>
 var editing=null,openLogs=new Set(),last=null;
 function h(tag,attrs){var e=document.createElement(tag),kids=[].slice.call(arguments,2);
@@ -980,7 +1418,30 @@ F.addEventListener("submit",function(e){e.preventDefault();var body=Object.fromE
   var path="/api/miners";if(editing){path="/api/miners/edit";body.id=editing;body.forget_key=document.getElementById("forget").checked;}
   post(path,body).then(function(r){document.getElementById("msg").textContent=r.error||"";
     if(r.ok){stopEdit();setTimeout(refresh,1500);setTimeout(refresh,6000);refresh();}});});
-refresh();setInterval(refresh,5000);
+function apps(){fetch("/api/devices").then(function(r){return r.ok?r.json():null;}).then(function(d){if(!d)return;
+  var list=document.getElementById("applist");
+  list.replaceChildren.apply(list,d.devices.length?d.devices.map(function(a){
+    return h("div",{class:"app"},h("div",null,h("div",null,a.label),h("div",{class:"mute small"},
+      "Paired "+new Date(a.paired*1000).toLocaleDateString()+", last seen "+new Date(a.seen*1000).toLocaleString())),
+      h("span",{class:"sp"}),h("button",{class:"btn danger",on:{click:function(){if(confirm("Remove "+a.label+"? It stops seeing these miners at once."))
+        post("/api/devices/remove",{id:a.id}).then(apps);}}},"Remove"));}):[h("div",{class:"mute small",style:"padding-top:10px"},"No app is paired yet.")]);});}
+var pairTimer=null;
+function closePair(){document.getElementById("pairbox").hidden=true;clearInterval(pairTimer);apps();}
+document.getElementById("pairbtn").addEventListener("click",function(){
+  post("/api/pair-code",{origin:location.origin}).then(function(r){if(!r.text)return;
+    document.getElementById("pairqr").innerHTML=r.svg;document.getElementById("pairtext").value=r.text;
+    var w=document.getElementById("pairwarn");w.hidden=r.urls.length>0;
+    w.textContent="This dashboard doesn't know its .onion address, so Crossbill on an iPhone can't reach it away from here. "+
+      "On StartOS this fills in by itself. Otherwise open this page at its .onion address and make the code there.";
+    document.getElementById("pairbox").hidden=false;clearInterval(pairTimer);
+    var tick=function(){var s=Math.max(0,Math.round((r.expires-Date.now())/1000));
+      document.getElementById("pairexp").textContent=s?"Expires in "+Math.floor(s/60)+":"+String(s%60).padStart(2,"0"):"Expired, make a new one";};
+    tick();pairTimer=setInterval(tick,1000);});});
+document.getElementById("pairdone").addEventListener("click",closePair);
+document.getElementById("pairbox").addEventListener("click",function(e){if(e.target.id==="pairbox")closePair();});
+document.getElementById("paircopy").addEventListener("click",function(){var t=document.getElementById("pairtext");t.select();
+  (navigator.clipboard?navigator.clipboard.writeText(t.value):Promise.reject()).catch(function(){document.execCommand("copy");});});
+refresh();setInterval(refresh,5000);apps();setInterval(apps,30000);
 </script></body></html>
 """
 
@@ -1007,6 +1468,7 @@ def main():
     ensure_data_dir()
     setup_runtime()
     load_miners()
+    load_devices()
     if DEMO and not miners:
         miners.extend([
             {"id": "demo1", "name": "KD Box 1", "host": "192.168.1.87", "port": 22, "user": "root"},
