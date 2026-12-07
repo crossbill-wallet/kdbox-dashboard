@@ -8,6 +8,7 @@
 - The sign-in password, as a PBKDF2-SHA256 hash (600,000 rounds) in `auth.json`, with the secret that signs
   session cookies. The password itself is never stored.
 - Each miner's SSH host key, in `host-keys/`, saved the first time it connects.
+- For each paired Crossbill app, a SHA-256 hash of its key in `devices.json`. The key itself stays in the app.
 
 ## What it guards
 
@@ -18,6 +19,10 @@
 - Wrong passwords are answered one at a time, a second apart.
 - `/api/summary` (totals and miner names, for StartOS health checks) answers the same machine without
   a session.
+- Crossbill's API (`/api/mining/v1/`) takes no cookies. Pairing needs a one-time code from a signed-in page,
+  good for 10 minutes; a wrong code is answered after a second, one at a time. Every other call needs a paired
+  app's key. A paired app can read the miners' readings and stop, resume or clear a safety stop, nothing more:
+  it can't add, edit or remove miners, see SSH passwords, or pair anything else. Remove on the page cuts it off.
 
 ## What it does not do
 

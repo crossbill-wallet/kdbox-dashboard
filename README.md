@@ -92,6 +92,13 @@ sh uninstall_autostart_macos.sh
 If miners show as unreachable only when it starts at login, macOS is blocking local network access for
 background Python. Allow Python under System Settings, Privacy & Security, Local Network.
 
+## Crossbill Wallet
+
+Crossbill Wallet's Mining tab shows the same totals and miners, and can stop and resume them. On the dashboard,
+choose **Pair Crossbill**; in Crossbill, open the Mining tab, tap **Pair** and scan the code. An iPhone reaches
+the dashboard through Tor at its .onion address, which the code carries. Crossbill on StartOS reaches it inside
+the Start9. Each paired app is listed on the page, with **Remove** to cut it off.
+
 ## When a miner's IP address changes
 
 Routers hand out addresses again after a power cut, so a box can come back at a new one. Choose **Edit** on its
@@ -110,6 +117,7 @@ SSH key**, and save.
 | `KDBOX_PORT`     | `8765`               | Port to listen on                               |
 | `KDBOX_DATA_DIR` | `~/.kdbox-dashboard` | Miners, their SSH keys, and the password hash   |
 | `KDBOX_SSH`      | `ssh`                | The ssh client to run                           |
+| `KDBOX_ADDRESSES`| (none)               | The dashboard's .onion address(es), for pairing |
 
 ## Password
 
