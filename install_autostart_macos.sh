@@ -1,5 +1,5 @@
 #!/bin/sh
-# Makes the KD Box Dashboard start at login on macOS and restart if it quits.
+# Makes the Crossbill Mining Dashboard start at login on macOS and restart if it quits.
 # Run from Terminal, in this folder:  sh install_autostart_macos.sh
 # Running it again updates an earlier install; your miners are kept.
 set -e

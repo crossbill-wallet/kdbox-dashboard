@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """
-KD Box Dashboard
+Crossbill Mining Dashboard (the KD Box Dashboard until 0.3.0)
 
-A web dashboard for original Goldshell KD Box miners converted to mine BLAKE2b
-(XBT) with the kd-video800.sh script. It signs in to each miner over SSH, runs
-the same status queries the script uses, and shows the results in a browser.
+A web dashboard for Goldshell box miners mining BLAKE2b (XBT). Two kinds:
+
+  kdbox      original KD Box miners converted with the kd-video800.sh script.
+             The dashboard signs in over SSH and runs the status queries the
+             script uses.
+  goldshell  miners on Goldshell's stock firmware, such as the HS Box in its
+             blake2b(SC) mode. The dashboard reads the miner's own web API on
+             port 80 (and its miner API on 4028); nothing is installed on the
+             miner and no SSH is needed. Stop and Resume switch the miner's
+             idle power plan and need its dashboard password.
 
 Runs on its own (macOS or Linux) or as a StartOS service.
 
@@ -50,12 +57,15 @@ import sys
 import tempfile
 import threading
 import time
+import socket
+import urllib.error
+import urllib.request
 import webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 ARGS = sys.argv[1:]
 DEMO = "--demo" in ARGS
@@ -808,10 +818,202 @@ def build_status(text):
     }
 
 
+# ---------------------------------------------------- goldshell stock firmware
+# Goldshell's own firmware answers on port 80 (the API its web page uses) and on
+# 4028 (the miner program's API). Readings need no sign-in. Changing the power
+# plan needs a token from /user/login with the miner's dashboard password.
+
+_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def gs_http(m, path, token=None, body=None, timeout=8):
+    """One call of the miner's web API. Returns the parsed JSON, or raises OSError/ValueError."""
+    host = m["host"]
+    port = int(m.get("port") or 80)
+    url = "http://%s%s%s" % (host, "" if port == 80 else ":%d" % port, path)
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method="PUT" if body is not None else "GET")
+    with _NO_PROXY.open(req, timeout=timeout) as r:
+        raw = r.read(1 << 20)
+    return json.loads(raw.decode("utf-8", "replace") or "null")
+
+
+def gs_rpc(host, command, timeout=5):
+    """The miner program's API on 4028. Returns the parsed JSON, or None."""
+    try:
+        with socket.create_connection((host, 4028), timeout=timeout) as c:
+            c.settimeout(timeout)
+            c.sendall(json.dumps({"command": command}).encode())
+            chunks = []
+            while True:
+                b = c.recv(65536)
+                if not b:
+                    break
+                chunks.append(b)
+        return json.loads(b"".join(chunks).rstrip(b"\x00").decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return None
+
+
+def _floats(text):
+    return [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", str(text or ""))]
+
+
+def gs_plan(setting):
+    """(modes for the algorithm in use, the mode selected) from /mcb/setting. A mode is {level, info}."""
+    if not isinstance(setting, dict):
+        return [], None
+    plans = setting.get("powerplans") or []
+    modes = []
+    for plan in plans:
+        if isinstance(plan, dict) and plan.get("algo") == setting.get("algoname"):
+            modes = [x for x in plan.get("mode") or [] if isinstance(x, dict)]
+    if not modes and plans and isinstance(plans[0], dict):
+        modes = [x for x in plans[0].get("mode") or [] if isinstance(x, dict)]
+    sel = setting.get("select")
+    # "select" names a mode by its level; firmware that numbers them by position is read that way too
+    current = next((x for x in modes if x.get("level") == sel), None)
+    if current is None and isinstance(sel, int) and 0 <= sel < len(modes):
+        current = modes[sel]
+    return modes, current
+
+
+def gs_is_idle(mode):
+    return bool(mode) and re.match(r"^\s*0\s*MHz", str(mode.get("info", ""))) is not None
+
+
+def gs_status(m):
+    try:
+        devs = gs_http(m, "/mcb/cgminer?cgminercmd=devs")
+    except urllib.error.HTTPError as e:
+        return {"state": "offline", "error": "The miner's web API answered with HTTP %d. Is this a Goldshell on stock firmware?" % e.code}
+    except (OSError, ValueError) as e:
+        return {"state": "offline", "error": "No answer from the miner's web page at %s (%s)" % (m["host"], getattr(e, "reason", e))}
+    boards = [b for b in (devs.get("data") if isinstance(devs, dict) else None) or [] if isinstance(b, dict)]
+
+    def opt(path):
+        try:
+            return gs_http(m, path)
+        except (OSError, ValueError):
+            return None
+
+    setting, pools, info = opt("/mcb/setting"), opt("/mcb/pools"), opt("/mcb/status")
+    modes, current = gs_plan(setting)
+    def num(v):  # this API sends numbers as numbers
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    now = sum(num(b.get("hashrate")) or 0 for b in boards) / 1000.0   # MH/s to GH/s
+    avg = sum(num(b.get("av_hashrate")) or 0 for b in boards) / 1000.0
+    temps = [t for b in boards for t in _floats(b.get("temp")) if t > 0]
+    fans = [f for b in boards for f in _floats(b.get("fanspeed"))]
+
+    elapsed = None
+    rpc = gs_rpc(m["host"], "summary")
+    try:
+        elapsed = num(rpc["SUMMARY"][0]["Elapsed"])
+    except (TypeError, KeyError, IndexError):
+        times = [num(b.get("time")) for b in boards if num(b.get("time")) is not None]
+        elapsed = max(times) if times else None
+
+    pool, worker = "", ""
+    if isinstance(pools, list):
+        p0 = next((x for x in pools if isinstance(x, dict) and x.get("active")), None) or next((x for x in pools if isinstance(x, dict)), {})
+        pool, worker = str(p0.get("url", "")), str(p0.get("user", ""))
+
+    if gs_is_idle(current):
+        state = "stopped"
+    elif now > 0:
+        state = "mining"
+    else:
+        state = "idle"
+    limits = [x for x in (setting or {}).get("temp_targets") or [] if isinstance(x, (int, float))] if isinstance(setting, dict) else []
+    total = lambda key: sum(num(b.get(key)) or 0 for b in boards) if boards else None
+    return {
+        "state": state, "fault": "",
+        "hash_now": now if state == "mining" else None,
+        "hash_avg": avg if state == "mining" else None,
+        "accepted": total("accepted"), "rejected": total("rejected"), "hw_errors": total("hwerrors"),
+        "elapsed": elapsed, "temps": temps, "fans": fans, "overheat": 0,
+        "pool": pool, "worker": worker,
+        "model": str((info or {}).get("model", "")) if isinstance(info, dict) else "",
+        "firmware": str((info or {}).get("firmware", "")) if isinstance(info, dict) else "",
+        "algo": str((setting or {}).get("algoname", "")) if isinstance(setting, dict) else "",
+        "plan": str((current or {}).get("info", "")),
+        "hot_at": max(limits) if limits else 80,
+        "controls": bool(m.get("password")) and any(gs_is_idle(x) for x in modes),
+        "log": "",
+        "raw": json.dumps(boards, indent=1, ensure_ascii=False),  # never the pools: they hold the pool password
+    }
+
+
+def gs_login(m):
+    """A token for the miner's web API, from its dashboard password."""
+    from urllib.parse import quote
+    user = m.get("user") or "admin"
+    try:
+        r = gs_http(m, "/user/login?username=%s&password=%s&cipher=false" % (quote(user, safe=""), quote(m.get("password", ""), safe="")))
+    except (OSError, ValueError) as e:
+        raise RuntimeError("The miner didn't answer the sign-in (%s)" % getattr(e, "reason", e))
+    token = r.get("JWT Token") if isinstance(r, dict) else None
+    if not token:
+        raise RuntimeError("The miner didn't accept its dashboard password. Edit the miner here and enter the password you use on the miner's own page.")
+    return token
+
+
+def gs_action(m, action):
+    """Stop or resume a stock Goldshell by switching between its idle power plan and its mining one."""
+    if action not in ("stop", "resume"):
+        return False, "", "This miner runs Goldshell's own firmware, which handles its own safety stops."
+    if not m.get("password"):
+        return False, "", "Stop and Resume need the miner's dashboard password. Edit the miner here and enter it."
+    try:
+        token = gs_login(m)
+        setting = gs_http(m, "/mcb/setting", token=token)
+        modes, current = gs_plan(setting)
+        idle = next((x for x in modes if gs_is_idle(x)), None)
+        work = next((x for x in sorted(modes, key=lambda x: x.get("level", 0)) if not gs_is_idle(x)), None)
+        target = idle if action == "stop" else work
+        if target is None:
+            return False, "", "This miner's firmware has no %s power plan to switch to." % ("idle" if action == "stop" else "mining")
+        if current is target:
+            return True, "Already %s." % ("stopped" if action == "stop" else "mining"), ""
+        # The plan is named by its level; if the miner doesn't take that, by its position
+        for value in (target.get("level"), modes.index(target)):
+            if value is None:
+                continue
+            gs_http(m, "/mcb/setting", token=token, body=dict(setting, select=value), timeout=15)
+            time.sleep(2)
+            _, after = gs_plan(gs_http(m, "/mcb/setting", token=token))
+            if after is not None and gs_is_idle(after) == (action == "stop"):
+                return True, "Power plan set to: %s" % after.get("info", ""), ""
+        return False, "", "The miner took the request but didn't change its power plan. Use the miner's own page, and tell us its firmware version."
+    except RuntimeError as e:
+        return False, "", str(e)
+    except urllib.error.HTTPError as e:
+        return False, "", "The miner refused the change (HTTP %d)." % e.code
+    except (OSError, ValueError) as e:
+        return False, "", "The miner didn't answer (%s)." % getattr(e, "reason", e)
+
+
 # --------------------------------------------------------------------- demo
 
 def demo_status(m):
     t = time.time()
+    if m.get("kind") == "goldshell":
+        return {
+            "state": "mining", "fault": "", "hash_now": 520 + random.uniform(-15, 15), "hash_avg": 512,
+            "accepted": int(t % 100000 / 5), "rejected": int(t % 100000 / 700), "hw_errors": 0,
+            "elapsed": int(t % 400000), "temps": [70 + random.uniform(-1, 2)], "fans": [1200, 1140],
+            "overheat": 0, "pool": "stratum+tcp://192.168.1.50:23336", "worker": "bc1qexampleaddress.hsbox",
+            "model": "Goldshell-HSBox", "firmware": "2.2.6", "algo": "blake2b(SC)",
+            "plan": "850 MHz 0.44 V 50 RPM 50 RPM", "hot_at": 80, "controls": True, "log": "", "raw": "demo",
+        }
     base = 750 + 40 * random.random() + 10 * (sum(map(ord, m["id"])) % 3)
     return {
         "state": "mining", "fault": "",
@@ -831,6 +1033,8 @@ def demo_status(m):
 def poll_one(m):
     if DEMO:
         st = demo_status(m)
+    elif m.get("kind") == "goldshell":
+        st = gs_status(m)
     else:
         ok, out, err = run_ssh(m, STATUS_CMD)
         st = build_status(out) if ok else {"state": "offline", "error": err}
@@ -864,8 +1068,8 @@ def snapshot():
             "auth": auth_required(),
             "version": VERSION,
             "miners": [{
-                "id": m["id"], "name": m["name"], "host": m["host"],
-                "port": m.get("port", 22), "user": m.get("user", "root"),
+                "id": m["id"], "name": m["name"], "host": m["host"], "kind": m.get("kind", "kdbox"),
+                "port": m.get("port", 22), "user": m.get("user", "root"), "has_password": bool(m.get("password")),
                 "status": latest.get(m["id"], {"state": "pending"}),
                 "history": list(history.get(m["id"], [])),
             } for m in miners],
@@ -903,10 +1107,22 @@ USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$")
 
 
 def clean_miner(body, existing=None):
-    """Returns (fields, error). On edit, a blank password keeps the old one."""
+    """Returns (fields, error). On edit, a blank password keeps the old one, and the kind of miner stays."""
     host = str(body.get("host", "")).strip()
     if not HOST_RE.match(host):
         return None, "Enter the miner's IP address, for example 192.168.1.87"
+    kind = existing.get("kind", "kdbox") if existing else str(body.get("kind") or "kdbox")
+    if kind not in ("kdbox", "goldshell"):
+        return None, "Choose the kind of miner"
+    if kind == "goldshell":
+        password = str(body.get("password", ""))
+        if len(password) > 200:
+            return None, "That password is too long"
+        name = str(body.get("name", "")).strip()[:40] or "Miner " + host
+        fields = {"kind": kind, "name": name, "host": host, "port": 80, "user": "admin"}
+        if password or existing is None:
+            fields["password"] = password
+        return fields, None
     try:
         port = int(body.get("port") or 22)
     except (TypeError, ValueError):
@@ -920,7 +1136,7 @@ def clean_miner(body, existing=None):
     if len(password) > 200:
         return None, "That SSH password is too long"
     name = str(body.get("name", "")).strip()[:40] or "KD Box " + host
-    fields = {"name": name, "host": host, "port": port, "user": user}
+    fields = {"kind": "kdbox", "name": name, "host": host, "port": port, "user": user}
     if password or existing is None:
         fields["password"] = password
     return fields, None
@@ -935,6 +1151,10 @@ def run_action(miner_id, action):
         return 400, {"error": "unknown miner or action"}
     if DEMO:
         return 200, {"ok": True, "output": "demo mode: nothing was sent"}
+    if m.get("kind") == "goldshell":
+        ok, out, err = gs_action(m, action)
+        wake.set()
+        return 200, {"ok": ok, "output": out, "error": err}
     ok, out, err = run_ssh(m, cmd + "; echo @@END", timeout=30)
     wake.set()
     return 200, {"ok": ok, "output": out.replace("@@END", "").strip(), "error": err}
@@ -943,10 +1163,10 @@ def run_action(miner_id, action):
 def crossbill_status():
     """What Crossbill's Mining tab shows: the totals and each miner, without SSH details or raw output."""
     keep = ("state", "fault", "error", "hash_now", "hash_avg", "accepted", "rejected", "hw_errors",
-            "elapsed", "temps", "fans", "pool", "worker", "checked")
+            "elapsed", "temps", "fans", "pool", "worker", "checked", "model", "firmware", "algo", "hot_at", "controls")
     with lock:
         items = [{
-            "id": m["id"], "name": m["name"], "host": m["host"],
+            "id": m["id"], "name": m["name"], "host": m["host"], "kind": m.get("kind", "kdbox"),
             "status": {k: v for k, v in latest.get(m["id"], {"state": "pending"}).items() if k in keep},
             "history": list(history.get(m["id"], []))[-60:],
         } for m in miners]
@@ -1196,22 +1416,22 @@ min-height:40px;font:inherit;font-size:14px;font-weight:700;cursor:pointer}
 .btn.secondary{background:var(--paper);color:var(--ink);border:1px solid var(--rule)}
 .btn.danger{background:var(--paper);color:var(--ember);border:1px solid var(--rule)}
 .btn.band{background:transparent;color:var(--on-band);border:1px solid #ffffff38}
-input{font:inherit;padding:10px 12px;border-radius:10px;border:1px solid var(--rule);background:var(--field);color:var(--ink);min-width:0;width:100%}
-input:focus{outline:2px solid var(--eye);outline-offset:1px}
+input,select{font:inherit;padding:10px 12px;border-radius:10px;border:1px solid var(--rule);background:var(--field);color:var(--ink);min-width:0;width:100%}
+input:focus,select:focus{outline:2px solid var(--eye);outline-offset:1px}
 label{display:flex;flex-direction:column;gap:5px;font-size:13px;color:var(--slate)}
 """
 
 LOGIN_PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>KD Box Dashboard</title><link rel="icon" href="/icon.png"><style>""" + STYLE + r"""
+<title>Crossbill Mining Dashboard</title><link rel="icon" href="/icon.png"><style>""" + STYLE + r"""
 .wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
 .card{background:var(--paper);border:1px solid var(--rule);border-radius:18px;padding:28px;width:100%;max-width:380px}
 .brand{display:flex;align-items:center;gap:12px;margin-bottom:20px}.brand img{width:44px;height:44px}
 h1{font-size:21px;margin:0}form{display:flex;flex-direction:column;gap:14px}
 .err{color:var(--ember);font-weight:700;min-height:20px;font-size:14px}
 </style></head><body><div class="wrap"><div class="card">
-<div class="brand"><img src="/icon.png" alt=""><div><h1>KD Box Dashboard</h1><div class="mute small">BLAKE2b / XBT</div></div></div>
+<div class="brand"><img src="/icon.png" alt=""><div><h1>Crossbill Mining Dashboard</h1><div class="mute small">BLAKE2b / XBT</div></div></div>
 <form method="post" action="/login">
 <label>Password<input type="password" name="password" autocomplete="current-password" autofocus required></label>
 <div class="err">__ERROR__</div>
@@ -1224,7 +1444,7 @@ h1{font-size:21px;margin:0}form{display:flex;flex-direction:column;gap:14px}
 SETUP_PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>KD Box Dashboard</title><link rel="icon" href="/icon.png"><style>""" + STYLE + r"""
+<title>Crossbill Mining Dashboard</title><link rel="icon" href="/icon.png"><style>""" + STYLE + r"""
 .wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
 .card{background:var(--paper);border:1px solid var(--rule);border-radius:18px;padding:28px;max-width:440px}
 h1{font-size:21px;margin:0 0 12px}code{font-family:var(--mono);font-size:14px}
@@ -1239,7 +1459,7 @@ h1{font-size:21px;margin:0 0 12px}code{font-family:var(--mono);font-size:14px}
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>KD Box Dashboard</title><link rel="icon" href="/icon.png"><style>""" + STYLE + r"""
+<title>Crossbill Mining Dashboard</title><link rel="icon" href="/icon.png"><style>""" + STYLE + r"""
 .band{background:var(--band);color:var(--on-band);padding:18px 24px 26px}
 .band .in{max-width:1180px;margin:0 auto}
 .top{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
@@ -1292,7 +1512,7 @@ textarea{font:12px/1.4 var(--mono);padding:8px;border-radius:10px;border:1px sol
 color:var(--ink);width:100%;height:72px;resize:none;word-break:break-all}
 </style></head><body>
 <div class="band"><div class="in">
-  <div class="top"><img src="/icon.png" alt=""><h1>KD Box Dashboard</h1><span class="dim small">BLAKE2b / XBT</span>
+  <div class="top"><img src="/icon.png" alt=""><h1>Crossbill Mining Dashboard</h1><span class="dim small">BLAKE2b / XBT</span>
     <span class="sp"></span><span id="demo" class="tag" hidden>Demo data</span><span id="tick" class="dim small"></span>
     <button class="btn band" type="button" id="pairbtn">Pair Crossbill</button>
     <form id="out" method="post" action="/logout" hidden><button class="btn band" type="submit">Sign out</button></form></div>
@@ -1303,17 +1523,21 @@ color:var(--ink);width:100%;height:72px;resize:none;word-break:break-all}
 <div class="card" id="formbox">
   <div class="head"><h2 id="ftitle">Add a miner</h2></div>
   <form id="mform" autocomplete="off">
+    <label>Kind of miner<select name="kind" id="fkind">
+      <option value="kdbox">KD Box converted to BLAKE2b (over SSH)</option>
+      <option value="goldshell">Goldshell stock firmware: HS Box and similar (no SSH)</option></select></label>
     <label>Name<input name="name" placeholder="KD Box 1"></label>
     <label>IP address<input name="host" placeholder="192.168.1.87" required></label>
-    <label>SSH user<input name="user" value="root"></label>
-    <label>SSH password<input name="password" type="password" autocomplete="new-password"></label>
-    <label>SSH port<input name="port" value="22" inputmode="numeric"></label>
+    <label class="ssh">SSH user<input name="user" value="root"></label>
+    <label><span id="fpwlabel">SSH password</span><input name="password" type="password" autocomplete="new-password"></label>
+    <label class="ssh">SSH port<input name="port" value="22" inputmode="numeric"></label>
     <div class="row"><button class="btn primary" type="submit" id="fsave">Add miner</button>
       <button class="btn secondary" type="button" id="fcancel" hidden>Cancel</button></div>
   </form>
   <label class="check" id="fkey" hidden><input type="checkbox" id="forget"> Forget saved SSH key (after resetting or replacing this box)</label>
   <div id="msg"></div>
-  <div class="mute small">SSH passwords stay on this server. Version __VERSION__.</div>
+  <div class="mute small" id="fhelp"></div>
+  <div class="mute small">Passwords stay on this server. Version __VERSION__.</div>
 </div>
 <div class="card" id="apps">
   <div class="head"><h2>Crossbill Wallet</h2></div>
@@ -1357,29 +1581,32 @@ function stat(label,value,cls){return h("div",null,h("div",{class:"label"},label
 var LABEL={mining:"Mining",fault:"Safety stop",stopped:"Stopped",offline:"Offline",idle:"Not mining",pending:"Checking"};
 function act(m,action,question){if(question&&!confirm(question))return;
   post("/api/action",{id:m.id,action:action}).then(function(r){if(r.ok===false)alert(r.error||"The miner did not accept the command.");refresh();});}
-function card(m){var s=m.status,c=h("div",{class:"card"});
+function card(m){var s=m.status,c=h("div",{class:"card"}),gs=m.kind==="goldshell";
   c.append(h("div",{class:"head"},h("h2",null,m.name),h("span",{class:"pill "+s.state},LABEL[s.state]||s.state),
     h("span",{class:"mute small",style:"margin-left:auto"},m.host)));
   if(s.state==="offline")c.append(h("div",{class:"note"},s.error||"No response"));
   else if(s.state!=="pending"){
     if(s.fault)c.append(h("div",{class:"note"},"Safety stop: "+s.fault+". Check the fans and airflow before restarting."));
-    if(s.state==="idle")c.append(h("div",{class:"note soft"},"The BLAKE2b miner is not answering. It may still be starting: a boot takes about two minutes."));
+    if(s.state==="idle")c.append(h("div",{class:"note soft"},gs?"The miner is on but not hashing. It may still be starting, or it has lost its pool.":"The BLAKE2b miner is not answering. It may still be starting: a boot takes about two minutes."));
     var r=rate(s.hash_now),a=rate(s.hash_avg);
     c.append(h("div",null,h("div",{class:"label"},"Hashrate"),h("div",{class:"rate"},r[0],h("small",null,r[1]),
       s.hash_avg!=null?h("small",null," avg "+a[0]+" "+a[1]):null)),spark(m.history));
     var tmax=s.temps.length?Math.max.apply(null,s.temps):null,tot=(s.accepted||0)+(s.rejected||0);
-    var slow=s.state==="mining"&&s.fans.some(function(f){return f<1000;});
+    var slow=!gs&&s.state==="mining"&&s.fans.some(function(f){return f<1000;});
     c.append(h("div",{class:"stats"},stat("Accepted",fmt(s.accepted)),
       stat("Rejected",fmt(s.rejected)+(tot?" ("+fmt(s.rejected/tot*100,1)+"%)":"")),stat("HW errors",fmt(s.hw_errors)),
-      stat("Temp",s.temps.length?s.temps.map(function(t){return fmt(t,0);}).join(" / ")+" C":"-",tmax>=78?"hot":""),
+      stat("Temp",s.temps.length?s.temps.map(function(t){return fmt(t,0);}).join(" / ")+" C":"-",tmax>=(s.hot_at||78)?"hot":""),
       stat("Fans",s.fans.length?s.fans.map(function(f){return fmt(f,0);}).join(" / "):"-",slow?"hot":""),
       stat("Uptime",dur(s.elapsed))));
-    if(s.pool)c.append(h("div",{class:"kv"},h("span",{class:"mute"},"Pool "),s.pool,h("br"),h("span",{class:"mute"},"Worker "),s.worker));
+    if(s.pool)c.append(h("div",{class:"kv"},h("span",{class:"mute"},"Pool "),s.pool,h("br"),h("span",{class:"mute"},"Worker "),s.worker,
+      gs&&s.model?[h("br"),h("span",{class:"mute"},"Miner "),s.model.replace("Goldshell-","Goldshell ")+(s.firmware?", firmware "+s.firmware:"")+(s.algo?", "+s.algo:"")]:null));
     c.append(h("details",{open:openLogs.has(m.id)||null,on:{toggle:function(e){e.target.open?openLogs.add(m.id):openLogs.delete(m.id);}}},
-      h("summary",null,"Log and raw miner output"),h("pre",null,s.log||"(the log is empty)"),h("pre",null,s.raw||"(no output)")));}
+      h("summary",null,gs?"Raw miner output":"Log and raw miner output"),gs?null:h("pre",null,s.log||"(the log is empty)"),h("pre",null,s.raw||"(no output)")));}
   var row=h("div",{class:"row"});
-  if(s.state==="mining"||s.state==="idle")row.append(h("button",{class:"btn secondary",on:{click:function(){act(m,"stop","Stop mining on "+m.name+"?");}}},"Stop"));
-  if(s.state==="stopped")row.append(h("button",{class:"btn primary",on:{click:function(){act(m,"resume");}}},"Resume"));
+  var can=!gs||s.controls;
+  if(can&&(s.state==="mining"||s.state==="idle"))row.append(h("button",{class:"btn secondary",on:{click:function(){act(m,"stop","Stop mining on "+m.name+"?");}}},"Stop"));
+  if(can&&s.state==="stopped")row.append(h("button",{class:"btn primary",on:{click:function(){act(m,"resume");}}},"Resume"));
+  if(gs&&!s.controls&&s.state==="stopped")c.append(h("div",{class:"note soft"},"Stopped on the miner's own page. Add its dashboard password here (Edit) to resume it from this page."));
   if(s.state==="fault")row.append(h("button",{class:"btn secondary",on:{click:function(){act(m,"clear","Clear the safety stop and restart "+m.name+"? Do this only after checking its fans and airflow.");}}},"Clear fault and restart"));
   row.append(h("button",{class:"btn secondary",on:{click:function(){startEdit(m);}}},"Edit"),
     h("span",{class:"mute small",style:"margin-left:auto"},ago(s.checked)),
@@ -1400,21 +1627,30 @@ function render(d){last=d;document.getElementById("demo").hidden=!d.demo;documen
     h("div",null,h("div",{class:"label"},"Accepted"),h("div",{class:"stat"},fmt(acc),h("small",null,acc+rej?fmt(rej/(acc+rej)*100,1)+"% rejected":""))),
     h("div",null,h("div",{class:"label"},"Hottest chip"),h("div",{class:"stat"},hottest==null?"-":fmt(hottest,0),h("small",null,"C"))));
   document.getElementById("grid").replaceChildren.apply(document.getElementById("grid"),ms.length?ms.map(card):
-    [h("div",{class:"card empty mute"},"No miners yet. Add your KD Box below with its IP address and SSH password.")]);
+    [h("div",{class:"card empty mute"},"No miners yet. Add one below: a converted KD Box with its SSH password, or a Goldshell on stock firmware by its IP address alone.")]);
   document.getElementById("tick").textContent="Refreshes every "+d.poll+" s";}
 function refresh(){fetch("/api/status").then(function(r){if(r.status===401){location.reload();return null;}return r.json();})
   .then(function(d){if(d)render(d);}).catch(function(){document.getElementById("tick").textContent="The dashboard is not answering";});}
 var F=document.getElementById("mform");
-function startEdit(m){editing=m.id;F.name.value=m.name;F.host.value=m.host;F.user.value=m.user;F.port.value=m.port;F.password.value="";
-  F.password.placeholder="Leave blank to keep";document.getElementById("ftitle").textContent="Edit "+m.name;
+function kindUI(){var gs=F.kind.value==="goldshell";
+  [].forEach.call(F.querySelectorAll(".ssh"),function(e){e.hidden=gs;});
+  document.getElementById("fpwlabel").textContent=gs?"Miner's dashboard password (optional)":"SSH password";
+  F.name.placeholder=gs?"HS Box 1":"KD Box 1";
+  document.getElementById("fkey").hidden=gs||!editing;
+  document.getElementById("fhelp").textContent=gs?"Read through the miner's own web page, with nothing installed on it. The password is the one for the miner's page, needed only for Stop and Resume. Tested with the HS Box on firmware 2.2.6.":
+    "For an original KD Box running the kd-video800.sh conversion.";}
+function startEdit(m){editing=m.id;F.kind.value=m.kind||"kdbox";F.kind.disabled=true;F.name.value=m.name;F.host.value=m.host;
+  if(m.kind!=="goldshell"){F.user.value=m.user;F.port.value=m.port;}F.password.value="";
+  F.password.placeholder=m.has_password?"Leave blank to keep":"";document.getElementById("ftitle").textContent="Edit "+m.name;
   document.getElementById("fsave").textContent="Save";document.getElementById("fcancel").hidden=false;
-  document.getElementById("fkey").hidden=false;document.getElementById("forget").checked=false;document.getElementById("msg").textContent="";
+  document.getElementById("forget").checked=false;document.getElementById("msg").textContent="";kindUI();
   document.getElementById("formbox").scrollIntoView({behavior:"smooth"});F.host.focus();}
-function stopEdit(){editing=null;F.reset();F.user.value="root";F.port.value="22";F.password.placeholder="";
+function stopEdit(){editing=null;F.kind.disabled=false;F.reset();F.user.value="root";F.port.value="22";F.password.placeholder="";
   document.getElementById("ftitle").textContent="Add a miner";document.getElementById("fsave").textContent="Add miner";
-  document.getElementById("fcancel").hidden=true;document.getElementById("fkey").hidden=true;}
+  document.getElementById("fcancel").hidden=true;kindUI();}
+F.kind.addEventListener("change",kindUI);kindUI();
 document.getElementById("fcancel").addEventListener("click",function(){stopEdit();document.getElementById("msg").textContent="";});
-F.addEventListener("submit",function(e){e.preventDefault();var body=Object.fromEntries(new FormData(F));
+F.addEventListener("submit",function(e){e.preventDefault();var body=Object.fromEntries(new FormData(F));body.kind=F.kind.value;
   var path="/api/miners";if(editing){path="/api/miners/edit";body.id=editing;body.forget_key=document.getElementById("forget").checked;}
   post(path,body).then(function(r){document.getElementById("msg").textContent=r.error||"";
     if(r.ok){stopEdit();setTimeout(refresh,1500);setTimeout(refresh,6000);refresh();}});});
@@ -1473,6 +1709,7 @@ def main():
         miners.extend([
             {"id": "demo1", "name": "KD Box 1", "host": "192.168.1.87", "port": 22, "user": "root"},
             {"id": "demo2", "name": "KD Box 2", "host": "192.168.1.88", "port": 22, "user": "root"},
+            {"id": "demo3", "kind": "goldshell", "name": "HS Box 1", "host": "192.168.1.90", "port": 80, "user": "admin", "password": "demo"},
         ])
     threading.Thread(target=poller, daemon=True).start()
     try:

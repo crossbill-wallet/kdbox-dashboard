@@ -8,6 +8,10 @@
 - The sign-in password, as a PBKDF2-SHA256 hash (600,000 rounds) in `auth.json`, with the secret that signs
   session cookies. The password itself is never stored.
 - Each miner's SSH host key, in `host-keys/`, saved the first time it connects.
+- For a Goldshell on stock firmware, the password of the miner's own dashboard page, if you enter one for Stop
+  and Resume, in `miners.json` beside the SSH passwords. Readings need no password. The dashboard talks to these
+  miners over plain HTTP on your network, as the miner's own page does, and never shows the pool password the
+  miner reports.
 - For each paired Crossbill app, a SHA-256 hash of its key in `devices.json`. The key itself stays in the app.
 
 ## What it guards
