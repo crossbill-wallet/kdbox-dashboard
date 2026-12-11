@@ -827,13 +827,13 @@ _NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def gs_http(m, path, token=None, body=None, timeout=8):
-    """One call of the miner's web API. Returns the parsed JSON, or raises OSError/ValueError."""
+    """One call of the miner's web API. token is the whole Authorization value. Returns the parsed JSON, or raises OSError/ValueError."""
     host = m["host"]
     port = int(m.get("port") or 80)
     url = "http://%s%s%s" % (host, "" if port == 80 else ":%d" % port, path)
     headers = {"Accept": "application/json"}
     if token:
-        headers["Authorization"] = "Bearer " + token
+        headers["Authorization"] = token
     data = None
     if body is not None:
         data = json.dumps(body).encode()
@@ -952,18 +952,88 @@ def gs_status(m):
     }
 
 
+# AES-128, encryption only, for the miner's sign-in: its own page sends the password as
+# AES-CBC under a fixed key, a zero IV and zero padding, in hex. Standard library has no AES.
+def _aes_sbox():
+    box, p, q = [0] * 256, 1, 1
+    while True:
+        p = p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)
+        q ^= q << 1
+        q ^= q << 2
+        q ^= q << 4
+        q &= 0xFF
+        if q & 0x80:
+            q ^= 0x09
+        x = q ^ (q << 1 | q >> 7) ^ (q << 2 | q >> 6) ^ (q << 3 | q >> 5) ^ (q << 4 | q >> 4)
+        box[p] = (x ^ 0x63) & 0xFF
+        if p == 1:
+            break
+    box[0] = 0x63
+    return box
+
+
+_SBOX = _aes_sbox()
+
+
+def _xtime(a):
+    return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
+
+
+def aes128_cbc_zero(key, data):
+    """AES-128-CBC of data under key, with a zero IV and zero padding."""
+    assert len(key) == 16
+    words = [list(key[i:i + 4]) for i in range(0, 16, 4)]
+    rcon = 1
+    for i in range(4, 44):
+        t = list(words[i - 1])
+        if i % 4 == 0:
+            t = [_SBOX[b] for b in t[1:] + t[:1]]
+            t[0] ^= rcon
+            rcon = _xtime(rcon)
+        words.append([a ^ b for a, b in zip(words[i - 4], t)])
+    keys = [sum(words[r * 4:r * 4 + 4], []) for r in range(11)]
+    data = bytes(data) + b"\x00" * (-len(data) % 16)
+    out, prev = b"", bytes(16)
+    for off in range(0, len(data), 16):
+        st = [a ^ b ^ k for a, b, k in zip(data[off:off + 16], prev, keys[0])]
+        for rnd in range(1, 11):
+            st = [_SBOX[b] for b in st]
+            st = [st[(i + 4 * (i % 4)) % 16] for i in range(16)]  # shift rows (column-major state)
+            if rnd < 10:
+                mixed = []
+                for c in range(0, 16, 4):
+                    a = st[c:c + 4]
+                    x = a[0] ^ a[1] ^ a[2] ^ a[3]
+                    mixed += [a[i] ^ x ^ _xtime(a[i] ^ a[(i + 1) % 4]) for i in range(4)]
+                st = mixed
+            st = [a ^ k for a, k in zip(st, keys[rnd])]
+        prev = bytes(st)
+        out += prev
+    return out
+
+
 def gs_login(m):
-    """A token for the miner's web API, from its dashboard password."""
+    """A token for the miner's web API, from its dashboard password, signed in as the miner's own page does."""
     from urllib.parse import quote
-    user = m.get("user") or "admin"
-    try:
-        r = gs_http(m, "/user/login?username=%s&password=%s&cipher=false" % (quote(user, safe=""), quote(m.get("password", ""), safe="")))
-    except (OSError, ValueError) as e:
-        raise RuntimeError("The miner didn't answer the sign-in (%s)" % getattr(e, "reason", e))
-    token = r.get("JWT Token") if isinstance(r, dict) else None
-    if not token:
-        raise RuntimeError("The miner didn't accept its dashboard password. Edit the miner here and enter the password you use on the miner's own page.")
-    return token
+    user = quote(m.get("user") or "admin", safe="")
+    password = m.get("password", "")
+    sealed = aes128_cbc_zero(b"!" * 16, password.encode()).hex()
+    refused = False
+    # The page's way first (the password encrypted); older firmware takes it in clear
+    for query in ("username=%s&password=%s&cipher=true" % (user, sealed),
+                  "username=%s&password=%s&cipher=false" % (user, quote(password, safe=""))):
+        try:
+            r = gs_http(m, "/user/login?" + query)
+        except urllib.error.HTTPError:
+            refused = True  # this firmware answers a wrong password with HTTP 500
+            continue
+        except (OSError, ValueError) as e:
+            raise RuntimeError("The miner didn't answer the sign-in (%s)" % getattr(e, "reason", e))
+        token = r.get("JWT Token") if isinstance(r, dict) else None
+        if token:
+            return token
+        refused = True
+    raise RuntimeError("The miner didn't accept its dashboard password. Edit the miner here and enter the password you use on the miner's own page.")
 
 
 def gs_action(m, action):
@@ -973,7 +1043,8 @@ def gs_action(m, action):
     if not m.get("password"):
         return False, "", "Stop and Resume need the miner's dashboard password. Edit the miner here and enter it."
     try:
-        token = gs_login(m)
+        jwt = gs_login(m)
+        token = "Bearer " + jwt
         setting = gs_http(m, "/mcb/setting", token=token)
         modes, current = gs_plan(setting)
         idle = next((x for x in modes if gs_is_idle(x)), None)
@@ -987,7 +1058,15 @@ def gs_action(m, action):
         for value in (target.get("level"), modes.index(target)):
             if value is None:
                 continue
-            gs_http(m, "/mcb/setting", token=token, body=dict(setting, select=value), timeout=15)
+            try:
+                gs_http(m, "/mcb/setting", token=token, body=dict(setting, select=value), timeout=15)
+            except urllib.error.HTTPError as e:
+                if e.code not in (401, 403) or token == jwt:
+                    raise
+                token = jwt  # firmware that takes the token without the Bearer prefix
+                gs_http(m, "/mcb/setting", token=token, body=dict(setting, select=value), timeout=15)
+            except ValueError:
+                pass  # an answer that isn't JSON: the read-back below decides
             time.sleep(2)
             _, after = gs_plan(gs_http(m, "/mcb/setting", token=token))
             if after is not None and gs_is_idle(after) == (action == "stop"):

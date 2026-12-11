@@ -9,7 +9,8 @@
   on 4028, with nothing installed on the miner and no SSH. The card shows hashrate, shares, hardware errors,
   temperature, fans, uptime, pool, worker, model, firmware and algorithm, and they count in the totals, the
   StartOS health checks and Crossbill's Mining tab.
-- **Stop and Resume on stock firmware** switch the miner between its mining power plan and its idle one. They
+- **Stop and Resume on stock firmware** switch the miner between its mining power plan and its idle one. The
+  dashboard signs in as the miner's own page does, with the password encrypted. They
   need the miner's own dashboard password, saved with the miner; without it the card is view only. Tested with
   the HS Box on firmware 2.2.6.
 - The temperature warning on a stock miner uses the miner's own upper limit (80 C on the HS Box) in place of the
