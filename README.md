@@ -1,13 +1,28 @@
 <p align="center">
-  <img src="icon.png" alt="KD Box Dashboard" width="21%">
+  <img src="icon.png" alt="Crossbill Mining Dashboard" width="21%">
 </p>
 
-# KD Box Dashboard
+# Crossbill Mining Dashboard
 
-A web dashboard for original Goldshell KD Box miners converted to mine BLAKE2b (XBT).
+A web dashboard for Goldshell box miners mining BLAKE2b (XBT): original KD Boxes converted with `kd-video800.sh`,
+and Goldshell miners on stock firmware such as the HS Box. It was the KD Box Dashboard until 0.3.0; the file,
+repository and StartOS package keep their `kdbox` names.
 
 One Python file and the OpenSSH client. Run it on your own computer, or install it on StartOS from the
 Crossbill registry and reach it from anywhere through Tor.
+
+## Goldshell miners on stock firmware
+
+A Goldshell that mines BLAKE2b on its own firmware, such as the HS Box in its **blake2b(SC)** mode, needs no
+conversion and no SSH (recent firmware has SSH closed anyway). Choose **Goldshell stock firmware** under Add a
+miner and enter its IP address. The dashboard reads the miner's own web API on port 80 (`/mcb/cgminer`,
+`/mcb/pools`, `/mcb/setting`, `/mcb/status`) and its miner API on port 4028, and shows the same card: hashrate,
+shares, hardware errors, temperature, fans, uptime, pool and worker, plus the model, firmware and algorithm.
+Nothing is installed or changed on the miner.
+
+**Stop** and **Resume** switch the miner between its mining power plan and its idle one (0 MHz). They need the
+password of the miner's own dashboard page, entered when you add or edit the miner; without it the card is
+view only. Tested with the HS Box on firmware 2.2.6.
 
 ## Why it exists
 
@@ -52,7 +67,7 @@ The status reading was checked against four original KD Boxes on the script, min
 
 ## On StartOS
 
-Install **KD Box Dashboard** from the Crossbill registry (`https://start9.crossbillwallet.com`). Run **Set
+Install **Crossbill Mining Dashboard** from the Crossbill registry (`https://start9.crossbillwallet.com`). Run **Set
 Password**, start the service, open its **Web UI** and sign in, then add each miner by its IP address and root
 SSH password. The Web UI's onion address reaches it through Tor from anywhere. The package lives at
 [crossbill-wallet/kdbox-dashboard-startos](https://github.com/crossbill-wallet/kdbox-dashboard-startos).

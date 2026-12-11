@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.0
+
+- **Now the Crossbill Mining Dashboard.** The name changes because it covers more than the KD Box. The file,
+  the repository and the StartOS package ID keep their `kdbox` names, so updates and saved miners carry over.
+- **Goldshell miners on stock firmware,** such as the HS Box in its blake2b(SC) mode. Choose the kind under Add
+  a miner and enter the IP address. They are read through the miner's own web API on port 80 and its miner API
+  on 4028, with nothing installed on the miner and no SSH. The card shows hashrate, shares, hardware errors,
+  temperature, fans, uptime, pool, worker, model, firmware and algorithm, and they count in the totals, the
+  StartOS health checks and Crossbill's Mining tab.
+- **Stop and Resume on stock firmware** switch the miner between its mining power plan and its idle one. The
+  dashboard signs in as the miner's own page does, with the password encrypted. They
+  need the miner's own dashboard password, saved with the miner; without it the card is view only. Tested with
+  the HS Box on firmware 2.2.6.
+- The temperature warning on a stock miner uses the miner's own upper limit (80 C on the HS Box) in place of the
+  conversion script's 78 C, and its slower fans no longer show as a warning.
+- The miner's pool password, which stock firmware hands to anything on the network, is never read into the page.
+
 ## 0.2.0
 
 - **Pair Crossbill.** A button at the top of the page shows a QR code that Crossbill Wallet's new Mining
