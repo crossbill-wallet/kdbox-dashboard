@@ -877,10 +877,12 @@ def gs_plan(setting):
     if not modes and plans and isinstance(plans[0], dict):
         modes = [x for x in plans[0].get("mode") or [] if isinstance(x, dict)]
     sel = setting.get("select")
-    # "select" names a mode by its level; firmware that numbers them by position is read that way too
-    current = next((x for x in modes if x.get("level") == sel), None)
-    if current is None and isinstance(sel, int) and 0 <= sel < len(modes):
+    # "select" is the mode's position in the list, as the miner's own page sets it
+    current = None
+    if isinstance(sel, int) and not isinstance(sel, bool) and 0 <= sel < len(modes):
         current = modes[sel]
+    if current is None:
+        current = next((x for x in modes if x.get("level") == sel), None)
     return modes, current
 
 
@@ -1054,19 +1056,18 @@ def gs_action(m, action):
             return False, "", "This miner's firmware has no %s power plan to switch to." % ("idle" if action == "stop" else "mining")
         if current is target:
             return True, "Already %s." % ("stopped" if action == "stop" else "mining"), ""
-        # The plan is named by its level; if the miner doesn't take that, by its position
-        for value in (target.get("level"), modes.index(target)):
-            if value is None:
-                continue
-            try:
-                gs_http(m, "/mcb/setting", token=token, body=dict(setting, select=value), timeout=15)
-            except urllib.error.HTTPError as e:
-                if e.code not in (401, 403) or token == jwt:
-                    raise
-                token = jwt  # firmware that takes the token without the Bearer prefix
-                gs_http(m, "/mcb/setting", token=token, body=dict(setting, select=value), timeout=15)
-            except ValueError:
-                pass  # an answer that isn't JSON: the read-back below decides
+        # As the miner's own page saves it: the whole settings block, with the plan's position in "select"
+        body = dict(setting, select=modes.index(target), manual=False)
+        try:
+            gs_http(m, "/mcb/setting", token=token, body=body, timeout=20)
+        except urllib.error.HTTPError as e:
+            if e.code not in (401, 403):
+                raise
+            token = jwt  # firmware that takes the token without the Bearer prefix
+            gs_http(m, "/mcb/setting", token=token, body=body, timeout=20)
+        except ValueError:
+            pass  # an answer that isn't JSON: the read-back below decides
+        for _ in range(5):
             time.sleep(2)
             _, after = gs_plan(gs_http(m, "/mcb/setting", token=token))
             if after is not None and gs_is_idle(after) == (action == "stop"):
