@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0
+
+- **Convert a KD Box.** `python3 kdbox_dashboard.py convert`, and the Convert a KD Box action on StartOS, set
+  up a new original KD Box for BLAKE2b from start to finish: sign in over SSH, check the box, copy
+  `kd-video800.sh` by Mining Degen to it, run its installer with your pool settings, and add the miner to the
+  dashboard. Nothing is pasted into the miner.
+- The script is downloaded from Mining Degen's gist at one fixed revision and checked against a SHA-256 hash
+  before it goes anywhere near a miner. It is not shipped in this repository.
+- With the SSH password left blank, Convert tries the two factory passwords reported for old KD Box firmware.
+- A box that is already converted is added to the dashboard without being touched.
+- The running dashboard notices a miner added by `convert` within ten seconds, with no restart.
+
 ## 0.3.0
 
 - **Now the Crossbill Mining Dashboard.** The name changes because it covers more than the KD Box. The file,

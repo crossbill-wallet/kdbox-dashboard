@@ -20,6 +20,10 @@ Runs on its own (macOS or Linux) or as a StartOS service.
   python3 kdbox_dashboard.py --no-browser       do not open a browser tab
   python3 kdbox_dashboard.py set-password [PW]  set the sign-in password
                                                 (read from stdin when left out)
+  python3 kdbox_dashboard.py convert            convert an original KD Box to
+                                                BLAKE2b over SSH and add it; asks
+                                                for the details (or reads them as
+                                                JSON from stdin with --json)
   python3 kdbox_dashboard.py --version
 
 Settings, from environment variables:
@@ -65,7 +69,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 ARGS = sys.argv[1:]
 DEMO = "--demo" in ARGS
@@ -109,7 +113,21 @@ ACTIONS = {
     "clear": "rm -f {d}/kd-video800.fault; sh {d}/kd-video800.sh resume".format(d=D),
 }
 
+# The conversion script, by Mining Degen. It is not shipped with the dashboard:
+# Convert downloads this one revision from his gist and checks it against the
+# hash below, so a box only ever gets the script this release was tested with.
+SCRIPT_URL = os.environ.get("KDBOX_SCRIPT_URL") or (
+    "https://gist.githubusercontent.com/miningdegen/7c4dea0a4fb28be2a50e886328a581f0/raw/"
+    "bbe1ac5e758d82610668f12ac0f810808bcfddd3/goldshell-kdbox-blake2b-800.sh")
+SCRIPT_PAGE = "https://gist.github.com/miningdegen/7c4dea0a4fb28be2a50e886328a581f0"
+SCRIPT_SHA256 = "eb57d33400b187b3eeb9d9dc60c79610f2f15f3a0c7af1bf0eff41d33dee155e"
+SCRIPT_FILE = os.path.join(DATA, "kd-video800.sh")
+# Root SSH passwords reported for the old KD Box firmware that still allows
+# SSH. Convert tries them, in this order, when no password is given.
+FACTORY_PASSWORDS = ("192837465", "!@#$%123")
+
 lock = threading.Lock()
+miners_seen = None   # (mtime, size) of miners.json as this process last read or wrote it
 miners = []          # dicts: id, name, host, port, user, password
 latest = {}          # id -> status dict
 history = {}         # id -> deque of [timestamp, GH/s]
@@ -139,8 +157,17 @@ def write_json(path, obj):
     os.replace(tmp, path)
 
 
+def miners_stamp():
+    try:
+        st = os.stat(MINERS_FILE)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def load_miners():
-    global miners
+    global miners, miners_seen
+    miners_seen = miners_stamp()
     try:
         with open(MINERS_FILE) as f:
             data = json.load(f)
@@ -150,7 +177,21 @@ def load_miners():
 
 
 def save_miners():
+    global miners_seen
     write_json(MINERS_FILE, miners)
+    miners_seen = miners_stamp()
+
+
+def reload_miners_if_changed():
+    """Picks up a miner that `convert` added from another process (the StartOS action)."""
+    with lock:
+        if miners_stamp() == miners_seen:
+            return
+        load_miners()
+        ids = {m["id"] for m in miners}
+        for store in (latest, history, ssh_extra):
+            for gone in [k for k in store if k not in ids]:
+                store.pop(gone, None)
 
 
 def load_devices():
@@ -622,8 +663,8 @@ OPTION_FOR = {
 }
 
 
-def run_ssh(m, remote_cmd, timeout=25):
-    """Run a command on the miner. Returns (ok, stdout, error message)."""
+def run_ssh(m, remote_cmd, timeout=25, stdin_data=None):
+    """Run a command on the miner. Returns (ok, stdout, error message). stdin_data is fed to the command."""
     env = dict(os.environ)
     env.update({
         "SSH_ASKPASS": ASKPASS,
@@ -651,8 +692,9 @@ def run_ssh(m, remote_cmd, timeout=25):
             cmd += ["-o", "%s=+%s" % (opt, ",".join(sorted(algos)))]
         cmd += ["-l", m.get("user", "root"), "--", m["host"], remote_cmd]
         try:
+            feed = {"stdin": subprocess.DEVNULL} if stdin_data is None else {"input": stdin_data}
             p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                               stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+                               env=env, start_new_session=True, **feed)
         except subprocess.TimeoutExpired:
             return False, "", "Timed out talking to the miner"
         except OSError as e:
@@ -682,6 +724,206 @@ def run_ssh(m, remote_cmd, timeout=25):
     elif "timed out" in low or "no route" in low or "refused" in low or "unreachable" in low:
         err = "Miner unreachable at %s. If its IP changed, choose Edit and enter the new one." % m["host"]
     return False, "", err
+
+
+# ------------------------------------------------------------------ convert
+
+POOL_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
+POOL_WORD_RE = re.compile(r"^[A-Za-z0-9._:@+-]{1,200}$")   # what the script accepts for the worker and password
+PROBE_CMD = (
+    'echo @@PROBE; [ "$(id -u)" = 0 ] && echo ROOT; '
+    "[ -x /usr/bin/intminer ] && [ -x {rpc} ] && echo TOOLS; "
+    "[ -s {d}/kd-video800.sh ] && [ -s {d}/kd-video800.json ] && echo CONVERTED; "
+    "{{ pidof xminerd || pidof minerd; }} >/dev/null 2>&1 && echo STOCK; "
+    "echo @@END"
+).format(rpc=RPC, d=D)
+COPY_CMD = (
+    "mkdir -p {d} && cat > {d}/kd-video800.sh.new && "
+    "[ \"$(tail -n 1 {d}/kd-video800.sh.new)\" = '# KD800_COMPLETE' ] && "
+    "[ \"$(wc -c < {d}/kd-video800.sh.new)\" -eq %d ] && sh -n {d}/kd-video800.sh.new && "
+    "chmod 700 {d}/kd-video800.sh.new && mv {d}/kd-video800.sh.new {d}/kd-video800.sh && echo @@COPIED; "
+    "echo @@END"
+).format(d=D)
+INSTALL_CMD = "sh {d}/kd-video800.sh install 2>&1; echo @@END".format(d=D)
+VERIFY_CMD = (
+    "echo @@V; pidof intminer >/dev/null 2>&1 && echo RUNNING; "
+    "echo @@FAULT; cat {d}/kd-video800.fault 2>/dev/null; echo @@END"
+).format(d=D)
+
+
+def script_from_gist(text):
+    """The gist is a paste-in wrapper around the script. Returns the script inside it."""
+    lines = text.replace("\r\n", "\n").split("\n")
+    try:
+        a = next(i for i, x in enumerate(lines) if x.startswith("cat > ") and x.endswith("<<'KD800_END'"))
+        b = lines.index("KD800_END", a)
+    except (StopIteration, ValueError):
+        return text
+    return "\n".join(lines[a + 1:b]) + "\n"
+
+
+def fetch_script():
+    """Returns (script text, error). Downloaded once, kept in the data folder, checked against SCRIPT_SHA256 each time."""
+    def good(text):
+        return hashlib.sha256(text.encode()).hexdigest() == SCRIPT_SHA256
+    try:
+        with open(SCRIPT_FILE, encoding="utf-8") as f:
+            cached = f.read()
+        if good(cached):
+            return cached, None
+    except (OSError, ValueError):
+        pass
+    try:
+        req = urllib.request.Request(SCRIPT_URL, headers={"User-Agent": "kdbox-dashboard/" + VERSION})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            raw = r.read(200000).decode("utf-8")
+    except Exception as e:
+        return None, ("Could not download the conversion script (%s). This needs internet access once. "
+                      "The script is at %s" % (e, SCRIPT_PAGE))
+    text = script_from_gist(raw)
+    if not good(text):
+        return None, ("The conversion script at the gist is not the revision this version was tested with, "
+                      "so nothing was sent to the miner. Update the dashboard, or see %s" % SCRIPT_PAGE)
+    try:
+        ensure_data_dir()
+        fd = os.open(SCRIPT_FILE + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(SCRIPT_FILE + ".new", SCRIPT_FILE)
+    except OSError:
+        pass  # the copy is only a cache
+    return text, None
+
+
+def clean_conversion(body):
+    """Returns (fields, error) for a conversion request."""
+    fields, err = clean_miner(dict(body, kind="kdbox"))
+    if err:
+        return None, err
+    pool_host = str(body.get("pool_host", "")).strip()
+    if pool_host.lower().startswith("stratum+tcp://"):
+        pool_host = pool_host[len("stratum+tcp://"):]
+    pool_port = body.get("pool_port")
+    if ":" in pool_host and not pool_port:
+        pool_host, _, pool_port = pool_host.rpartition(":")
+    if not POOL_HOST_RE.match(pool_host):
+        return None, "Enter the pool's address, for example 192.168.1.20 (letters, digits, dots and dashes)"
+    try:
+        pool_port = int(pool_port)
+    except (TypeError, ValueError):
+        pool_port = 0
+    if not 1 <= pool_port <= 65535:
+        return None, "The pool port must be a number from 1 to 65535"
+    worker = str(body.get("worker", "")).strip()
+    if not POOL_WORD_RE.match(worker):
+        return None, ("The worker can hold letters, digits and . _ : @ + - with no spaces, "
+                      "for example your payout address, a dot, and a label: bc1q...xyz.KDbox1")
+    pool_pass = str(body.get("pool_pass", "")).strip() or "x"
+    if not POOL_WORD_RE.match(pool_pass):
+        return None, "The pool password can hold letters, digits and . _ : @ + - with no spaces"
+    fields.update(pool_host=pool_host, pool_port=pool_port, worker=worker, pool_pass=pool_pass)
+    return fields, None
+
+
+def convert_kdbox(body):
+    """Converts an original KD Box to BLAKE2b with kd-video800.sh and adds it to the dashboard.
+
+    Returns {"ok", "message", "steps"}. A box that is already converted is only added.
+    Nothing is written to the miner unless it has the stock miner tools and the script passed its checks.
+    """
+    steps = []
+
+    def done(ok, message):
+        return {"ok": ok, "message": message, "steps": steps}
+
+    fields, err = clean_conversion(body)
+    if err:
+        return done(False, err)
+    pool = {k: fields.pop(k) for k in ("pool_host", "pool_port", "worker", "pool_pass")}
+    load_miners()
+    if any(m.get("kind", "kdbox") == "kdbox" and m["host"] == fields["host"] for m in miners):
+        return done(False, "A KD Box at %s is already on the dashboard. Remove it there first to convert it again."
+                    % fields["host"])
+    if DEMO:
+        return done(True, "Demo mode: nothing was sent to a miner.")
+
+    m = dict(fields, id=secrets.token_hex(4))
+    given = m.get("password", "")
+    probe = None
+    for password in ([given] if given else FACTORY_PASSWORDS):
+        m["password"] = password
+        ok, out, err = run_ssh(m, PROBE_CMD)
+        if ok:
+            probe = out
+            break
+        if not err.startswith("Login refused"):
+            break
+    if probe is None:
+        forget_key(m)
+        if err.startswith("Login refused"):
+            return done(False, "The miner refused the SSH password. " + (
+                "Check it and run this again." if given else
+                "Neither factory password (%s) worked, so this box has its own: enter it and run this again."
+                % " or ".join(FACTORY_PASSWORDS)))
+        if err.startswith("Miner unreachable"):
+            return done(False, "No SSH answer from %s. Check the address. If the miner's own page opens there in a "
+                        "browser, its firmware has SSH locked and this conversion can't be used on it." % m["host"])
+        return done(False, err)
+    steps.append("Signed in over SSH as %s%s" % (m["user"], "" if given else " with the factory password " + m["password"]))
+    flags = set(probe.split())
+    if "ROOT" not in flags or "TOOLS" not in flags:
+        forget_key(m)
+        return done(False, "This doesn't look like an original KD Box with root SSH: the stock miner tools "
+                    "(/usr/bin/intminer) are missing. The KD Box Pro and KD Box II can't be converted. "
+                    "Nothing was changed on the miner.")
+
+    def add():
+        with lock:
+            load_miners()
+            miners.append(m)
+            save_miners()
+        wake.set()
+        steps.append("Added to the dashboard as %s" % m["name"])
+
+    if "CONVERTED" in flags:
+        steps.append("Already converted: its script and pool settings were left as they are")
+        add()
+        return done(True, "%s was already converted, so only the dashboard changed: it is on the page now."
+                    % m["name"])
+    if "STOCK" not in flags:
+        forget_key(m)
+        return done(False, "The miner's stock controller isn't running, and the script needs it. Restart the "
+                    "miner, wait two minutes, and run this again. Nothing was changed on the miner.")
+
+    script, err = fetch_script()
+    if err:
+        forget_key(m)
+        return done(False, err)
+    steps.append("Got kd-video800.sh by Mining Degen and checked it")
+    ok, out, err = run_ssh(m, COPY_CMD % len(script.encode()), timeout=40, stdin_data=script)
+    if not ok or "@@COPIED" not in out:
+        forget_key(m)
+        return done(False, "The script didn't arrive on the miner whole, so it was not installed and the miner "
+                    "is unchanged. %s" % (err or "Run this again."))
+    steps.append("Copied the script to %s on the miner" % D)
+
+    answers = "%s\n%d\n%s\n%s\n" % (pool["pool_host"], pool["pool_port"], pool["worker"], pool["pool_pass"])
+    ok, out, err = run_ssh(m, INSTALL_CMD, timeout=90, stdin_data=answers)
+    said = out.replace("@@END", "").strip()
+    launched = "800 clock launched" in said or "Miner already running" in said
+    _, check, _ = run_ssh(m, VERIFY_CMD)
+    running = "RUNNING" in check.split("@@FAULT")[0]
+    fault = check.split("@@FAULT")[-1].replace("@@END", "").strip() if "@@FAULT" in check else ""
+    if not (launched or running) or fault:
+        add()
+        tail = fault or (said.splitlines()[-1] if said else err) or "no answer"
+        return done(False, "The script was installed but the miner did not start: %s. It is on the dashboard, "
+                    "where its card shows the state and has Resume and Clear fault." % tail)
+    steps.append("Ran its installer: pool stratum+tcp://%s:%d, worker %s" % (pool["pool_host"], pool["pool_port"], pool["worker"]))
+    steps.append("BLAKE2b mining started, and it will start again by itself after a reboot")
+    add()
+    return done(True, "%s is converted and mining. Hashrate takes about two minutes to show, and settles near "
+                "760 GH/s. Check its temperature on the dashboard for the first hour." % m["name"])
 
 
 # ------------------------------------------------------------------ parsing
@@ -1129,6 +1371,7 @@ def poll_one(m):
 
 def poller():
     while True:
+        reload_miners_if_changed()
         with lock:
             todo = [dict(m) for m in miners]
         threads = [threading.Thread(target=poll_one, args=(m,), daemon=True) for m in todo]
@@ -1774,12 +2017,50 @@ def cli_set_password():
     print("Password set. Every open session is signed out.")
 
 
+def cli_convert():
+    """`convert --json` reads one JSON object from stdin and prints one; otherwise it asks."""
+    ensure_data_dir()
+    setup_runtime()
+    if "--json" in ARGS:
+        try:
+            body = json.loads(sys.stdin.read() or "{}")
+            if not isinstance(body, dict):
+                raise ValueError
+        except ValueError:
+            print(json.dumps({"ok": False, "message": "bad request", "steps": []}))
+            return
+        print(json.dumps(convert_kdbox(body)))
+        return
+    import getpass
+    print("Convert an original Goldshell KD Box to BLAKE2b with kd-video800.sh by Mining Degen.")
+    print("Not for the KD Box Pro or KD Box II. The script replaces the miner's stock fan and heat control")
+    print("with its own safety stop at 84 C.\n")
+    body = {
+        "host": input("Miner IP address: "),
+        "name": input("Name on the dashboard [KD Box]: "),
+        "password": getpass.getpass("Root SSH password [blank tries %s]: " % ", then ".join(FACTORY_PASSWORDS)),
+        "pool_host": input("Pool host: "),
+        "pool_port": input("Pool port: "),
+        "worker": input("Worker (payout address, a dot, a label; no spaces): "),
+        "pool_pass": input("Pool password [x]: "),
+    }
+    print("\nWorking. This takes up to a minute.")
+    res = convert_kdbox(body)
+    for step in res["steps"]:
+        print("  - " + step)
+    print(res["message"])
+    sys.exit(0 if res["ok"] else 1)
+
+
 def main():
     if "--version" in ARGS:
         print(VERSION)
         return
     if ARGS[:1] == ["set-password"]:
         cli_set_password()
+        return
+    if ARGS[:1] == ["convert"]:
+        cli_convert()
         return
     ensure_data_dir()
     setup_runtime()
