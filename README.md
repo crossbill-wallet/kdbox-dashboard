@@ -46,7 +46,7 @@ queries the script uses, and shows:
 - Totals across every miner: total hashrate, miners mining, accepted shares, hottest chip
 
 It changes nothing on a miner except through those three buttons, which run the script's own `stop` and
-`resume` commands.
+`resume` commands, and through Convert, described below, when you run it.
 
 ## Compatibility
 
@@ -58,6 +58,49 @@ It changes nothing on a miner except through those three buttons, which run the 
 | Miner tools       | `/usr/bin/intminer` and `/usr/bin/intminer-rpc` (stock on firmware that allows root SSH)                |
 
 Conversion script: https://gist.github.com/miningdegen/7c4dea0a4fb28be2a50e886328a581f0
+
+## Converting a new KD Box
+
+The dashboard can do the conversion for you, so nothing is pasted into the miner. On StartOS, run the
+**Convert a KD Box** action. Anywhere else:
+
+```sh
+python3 kdbox_dashboard.py convert
+```
+
+It asks for the miner's IP address, its root SSH password, and your pool's host, port and worker. Then it:
+
+1. Signs in over SSH. With the password left blank it tries the two factory passwords reported for this
+   firmware, `192837465` and then `!@#$%123`. If SSH doesn't answer, it signs in to the miner's own page
+   (password `123456789` unless you give another) and asks it to start SSH: stock firmware 2.2.1 has SSH
+   but keeps it switched off.
+2. Checks that the box is an original KD Box with the stock miner tools, and stops there if not.
+3. Downloads `kd-video800.sh` from Mining Degen's gist, at the one revision this version was tested with, and
+   checks it against a SHA-256 hash. A script that differs is never sent to a miner.
+4. Copies it to `/mnt/config` on the miner, checks it arrived whole, and runs its `install` with your pool
+   settings. The script starts BLAKE2b mining and sets itself to start again after a reboot.
+5. Writes one small boot file, `/etc/init.d/S98crossbillssh`, that keeps the miner's SSH server running
+   after every restart. Without it a 2.2.1 box keeps mining after a power cut but drops off the dashboard.
+6. Adds the miner to the dashboard.
+
+A box that is already converted, on the dashboard or not, keeps its script and pool settings: Convert only
+checks its SSH access, writes the boot file, and adds it if it is missing. Run it again on such a box if it
+went unreachable after a power cut. A converted box freezes its own page about 90 seconds after it starts,
+so if its SSH is off, start Convert and then switch the miner off and on: Convert waits for the page.
+
+Before you run it:
+
+- **Original KD Box only.** Not the KD Box Pro or KD Box II.
+- **Firmware 2.2.1 or older.** Tested on 2.2.1. Firmware 2.2.3 and later lock SSH for good, so do not
+  update the miner's firmware.
+- **Give the box a fixed IP address** (a DHCP reservation in your router), so it is still found after a reboot.
+- **Worker name:** most BLAKE2b pools and a Datum gateway want your payout address, a dot, and a label, with no
+  spaces: `bc1q...xyz.KDbox1`.
+- **Heat.** The script replaces the miner's stock fan and heat control with its own watchdog, which stops the
+  box at 84 C. Give it clear airflow and watch its temperature here for the first hour.
+
+The script is Mining Degen's work and is not part of this repository. The download needs internet access once;
+the copy is then kept in the data folder.
 
 **Not compatible:** the KD Box Pro, KD Box II, KD Lite, KD5, KD6, KD Max, or any other model. Those either
 cannot hash BLAKE2b or do not run this script. A KD Box converted with another tool that installs its own web
