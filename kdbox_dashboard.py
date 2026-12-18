@@ -125,6 +125,8 @@ SCRIPT_FILE = os.path.join(DATA, "kd-video800.sh")
 # Root SSH passwords reported for the old KD Box firmware that still allows
 # SSH. Convert tries them, in this order, when no password is given.
 FACTORY_PASSWORDS = ("192837465", "!@#$%123")
+# The password of the miner's own page, as shipped.
+FACTORY_WEB_PASSWORD = "123456789"
 
 lock = threading.Lock()
 miners_seen = None   # (mtime, size) of miners.json as this process last read or wrote it
@@ -751,6 +753,98 @@ VERIFY_CMD = (
 ).format(d=D)
 
 
+# Stock KD Box firmware 2.2.1 has an SSH server but switches it off at every
+# start. This small boot file, written by Convert, starts it again and keeps it
+# running, so the dashboard can still read the miner after a power cut.
+KEEP_SSH_FILE = "/etc/init.d/S98crossbillssh"
+KEEP_SSH_SCRIPT = """#!/bin/sh
+# Written by Crossbill Mining Dashboard. Keeps the miner's own SSH server
+# running. Delete this file to undo it.
+[ "${1:-}" = start ] || exit 0
+[ -x /usr/sbin/sshd ] || exit 0
+(
+ while :; do
+  pidof sshd >/dev/null 2>&1 || /usr/sbin/sshd
+  sleep 10
+ done
+) </dev/null >/dev/null 2>&1 &
+exit 0
+"""
+KEEP_SSH_CMD = (
+    "[ -x /usr/sbin/sshd ] || {{ echo @@NOSSHD; echo @@END; exit 0; }}; "
+    "cat > {f}.new && [ \"$(wc -c < {f}.new)\" -eq %d ] && sh -n {f}.new && chmod 700 {f}.new && "
+    "{{ cmp -s {f}.new {f} && rm -f {f}.new && echo @@SAME || {{ mv {f}.new {f} && echo @@KEPT; }}; }}; "
+    "[ -e /tmp/crossbill-ssh.on ] || {{ : > /tmp/crossbill-ssh.on; sh {f} start; }}; "
+    "echo @@END"
+).format(f=KEEP_SSH_FILE)
+
+
+def port_open(host, port, timeout=3):
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def open_ssh_by_page(m, web_password, wait=75):
+    """Asks the miner's own page to start its SSH server, as firmware 2.2.1 needs. Returns an error, or None.
+
+    A converted box freezes that page about 90 seconds after it starts, so this
+    waits a while for the page to come up: long enough to catch a box that is
+    switched off and on while this runs.
+    """
+    from urllib.parse import quote
+    web = {"host": m["host"]}
+    info, end = None, time.time() + wait
+    while True:
+        try:
+            info = gs_http(web, "/mcb/status", timeout=3)
+            break
+        except (OSError, ValueError):
+            if time.time() >= end:
+                break
+            time.sleep(2)
+    if not isinstance(info, dict):
+        return ("No answer from %s, over SSH or from the miner's own page. Check the address. If this box is "
+                "already converted, its page only answers in the first minute after it is switched on: "
+                "start this action, then switch the miner off and on right away." % m["host"])
+    model = str(info.get("model", ""))
+    if "kdbox" not in model.lower().replace("-", "").replace(" ", "") or "pro" in model.lower() or "ii" in model.lower():
+        return ("The miner at %s says it is a %s. Only the original KD Box can be converted. Nothing was changed."
+                % (m["host"], model or "different model"))
+    password = web_password or FACTORY_WEB_PASSWORD
+    sealed = aes128_cbc_zero(b"!" * 16, password.encode()).hex()
+    token = None
+    for query in ("password=%s" % quote(password, safe=""),
+                  "password=%s&cipher=true" % sealed,
+                  "password=%s&cipher=false" % quote(password, safe="")):
+        try:
+            r = gs_http(web, "/user/login?username=admin&" + query)
+        except (OSError, ValueError):
+            continue
+        token = r.get("JWT Token") if isinstance(r, dict) else None
+        if token:
+            break
+    if not token:
+        return ("SSH is switched off on this miner (firmware %s), and its page refused the dashboard password%s. "
+                "Enter the password you use to unlock the miner's own page, and run this again. Nothing was changed."
+                % (info.get("firmware", "?"), "" if web_password else " " + FACTORY_WEB_PASSWORD))
+    for auth in ("Bearer " + token, token):
+        try:
+            gs_http(web, "/mcb/protect", token=auth, body={})
+            break
+        except (OSError, ValueError):
+            continue
+    end = time.time() + 20
+    while time.time() < end:
+        if port_open(m["host"], m.get("port", 22)):
+            return None
+        time.sleep(2)
+    return ("The miner's page (firmware %s) took the request, but SSH did not start. Firmware 2.2.3 and later lock "
+            "SSH for good; this works on 2.2.1 and older. Nothing was changed." % info.get("firmware", "?"))
+
+
 def script_from_gist(text):
     """The gist is a paste-in wrapper around the script. Returns the script inside it."""
     lines = text.replace("\r\n", "\n").split("\n")
@@ -821,7 +915,8 @@ def clean_conversion(body):
     pool_pass = str(body.get("pool_pass", "")).strip() or "x"
     if not POOL_WORD_RE.match(pool_pass):
         return None, "The pool password can hold letters, digits and . _ : @ + - with no spaces"
-    fields.update(pool_host=pool_host, pool_port=pool_port, worker=worker, pool_pass=pool_pass)
+    fields.update(pool_host=pool_host, pool_port=pool_port, worker=worker, pool_pass=pool_pass,
+                  web_password=str(body.get("web_password", "")).strip())
     return fields, None
 
 
@@ -840,26 +935,46 @@ def convert_kdbox(body):
     if err:
         return done(False, err)
     pool = {k: fields.pop(k) for k in ("pool_host", "pool_port", "worker", "pool_pass")}
+    web_password = fields.pop("web_password")
     load_miners()
-    if any(m.get("kind", "kdbox") == "kdbox" and m["host"] == fields["host"] for m in miners):
-        return done(False, "A KD Box at %s is already on the dashboard. Remove it there first to convert it again."
-                    % fields["host"])
+    known = next((x for x in miners if x.get("kind", "kdbox") == "kdbox" and x["host"] == fields["host"]), None)
     if DEMO:
         return done(True, "Demo mode: nothing was sent to a miner.")
 
-    m = dict(fields, id=secrets.token_hex(4))
-    given = m.get("password", "")
-    probe = None
-    for password in ([given] if given else FACTORY_PASSWORDS):
-        m["password"] = password
-        ok, out, err = run_ssh(m, PROBE_CMD)
-        if ok:
-            probe = out
-            break
-        if not err.startswith("Login refused"):
-            break
+    given = fields.get("password", "")
+    if known:
+        # Already on the dashboard: keep its entry, and use its saved password unless a new one was typed.
+        m = dict(known)
+        saved = known.get("password", "")
+        tries = [given] if given else ([saved] if saved else []) + [x for x in FACTORY_PASSWORDS if x != saved]
+    else:
+        m = dict(fields, id=secrets.token_hex(4))
+        tries = [given] if given else list(FACTORY_PASSWORDS)
+
+    def sign_in():
+        out = err = ""
+        for password in tries:
+            m["password"] = password
+            ok, out, err = run_ssh(m, PROBE_CMD)
+            if ok:
+                return out, ""
+            if not err.startswith("Login refused"):
+                break
+        return None, err
+
+    probe, err = sign_in()
+    if probe is None and err.startswith("Miner unreachable"):
+        # No SSH answer. Firmware 2.2.1 keeps SSH off until the miner's own page starts it.
+        problem = open_ssh_by_page(m, web_password)
+        if problem:
+            if not known:
+                forget_key(m)
+            return done(False, problem)
+        steps.append("SSH was switched off: started it through the miner's own page")
+        probe, err = sign_in()
     if probe is None:
-        forget_key(m)
+        if not known:
+            forget_key(m)
         if err.startswith("Login refused"):
             return done(False, "The miner refused the SSH password. " + (
                 "Check it and run this again." if given else
@@ -869,10 +984,12 @@ def convert_kdbox(body):
             return done(False, "No SSH answer from %s. Check the address. If the miner's own page opens there in a "
                         "browser, its firmware has SSH locked and this conversion can't be used on it." % m["host"])
         return done(False, err)
-    steps.append("Signed in over SSH as %s%s" % (m["user"], "" if given else " with the factory password " + m["password"]))
+    steps.append("Signed in over SSH as %s%s" % (
+        m["user"], " with the factory password " + m["password"] if not given and not known else ""))
     flags = set(probe.split())
     if "ROOT" not in flags or "TOOLS" not in flags:
-        forget_key(m)
+        if not known:
+            forget_key(m)
         return done(False, "This doesn't look like an original KD Box with root SSH: the stock miner tools "
                     "(/usr/bin/intminer) are missing. The KD Box Pro and KD Box II can't be converted. "
                     "Nothing was changed on the miner.")
@@ -880,29 +997,47 @@ def convert_kdbox(body):
     def add():
         with lock:
             load_miners()
-            miners.append(m)
+            for i, x in enumerate(miners):
+                if x["id"] == m["id"]:
+                    miners[i] = m   # already listed: only its working password is saved
+                    break
+            else:
+                miners.append(m)
+                steps.append("Added to the dashboard as %s" % m["name"])
             save_miners()
         wake.set()
-        steps.append("Added to the dashboard as %s" % m["name"])
+
+    def keep_ssh():
+        ok, out, _ = run_ssh(m, KEEP_SSH_CMD % len(KEEP_SSH_SCRIPT.encode()), stdin_data=KEEP_SSH_SCRIPT)
+        if ok and ("@@KEPT" in out or "@@SAME" in out):
+            steps.append("SSH is set to stay on after a reboot (%s on the miner)" % KEEP_SSH_FILE)
+            return True
+        steps.append("Could not set SSH to stay on after a reboot: if the miner drops off the dashboard "
+                     "after a power cut, run this action again")
+        return False
 
     if "CONVERTED" in flags:
         steps.append("Already converted: its script and pool settings were left as they are")
+        keep_ssh()
         add()
-        return done(True, "%s was already converted, so only the dashboard changed: it is on the page now."
-                    % m["name"])
+        return done(True, "%s was already converted, so its mining setup was not touched. It is on the dashboard, "
+                    "and its SSH access was checked." % m["name"])
     if "STOCK" not in flags:
-        forget_key(m)
+        if not known:
+            forget_key(m)
         return done(False, "The miner's stock controller isn't running, and the script needs it. Restart the "
                     "miner, wait two minutes, and run this again. Nothing was changed on the miner.")
 
     script, err = fetch_script()
     if err:
-        forget_key(m)
+        if not known:
+            forget_key(m)
         return done(False, err)
     steps.append("Got kd-video800.sh by Mining Degen and checked it")
     ok, out, err = run_ssh(m, COPY_CMD % len(script.encode()), timeout=40, stdin_data=script)
     if not ok or "@@COPIED" not in out:
-        forget_key(m)
+        if not known:
+            forget_key(m)
         return done(False, "The script didn't arrive on the miner whole, so it was not installed and the miner "
                     "is unchanged. %s" % (err or "Run this again."))
     steps.append("Copied the script to %s on the miner" % D)
@@ -915,12 +1050,14 @@ def convert_kdbox(body):
     running = "RUNNING" in check.split("@@FAULT")[0]
     fault = check.split("@@FAULT")[-1].replace("@@END", "").strip() if "@@FAULT" in check else ""
     if not (launched or running) or fault:
+        keep_ssh()
         add()
         tail = fault or (said.splitlines()[-1] if said else err) or "no answer"
         return done(False, "The script was installed but the miner did not start: %s. It is on the dashboard, "
                     "where its card shows the state and has Resume and Clear fault." % tail)
     steps.append("Ran its installer: pool stratum+tcp://%s:%d, worker %s" % (pool["pool_host"], pool["pool_port"], pool["worker"]))
     steps.append("BLAKE2b mining started, and it will start again by itself after a reboot")
+    keep_ssh()
     add()
     return done(True, "%s is converted and mining. Hashrate takes about two minutes to show, and settles near "
                 "760 GH/s. Check its temperature on the dashboard for the first hour." % m["name"])
@@ -2039,12 +2176,13 @@ def cli_convert():
         "host": input("Miner IP address: "),
         "name": input("Name on the dashboard [KD Box]: "),
         "password": getpass.getpass("Root SSH password [blank tries %s]: " % ", then ".join(FACTORY_PASSWORDS)),
+        "web_password": getpass.getpass("Miner page password, used only if SSH is off [%s]: " % FACTORY_WEB_PASSWORD),
         "pool_host": input("Pool host: "),
         "pool_port": input("Pool port: "),
         "worker": input("Worker (payout address, a dot, a label; no spaces): "),
         "pool_pass": input("Pool password [x]: "),
     }
-    print("\nWorking. This takes up to a minute.")
+    print("\nWorking. This takes up to a minute, or three if SSH has to be started first.")
     res = convert_kdbox(body)
     for step in res["steps"]:
         print("  - " + step)

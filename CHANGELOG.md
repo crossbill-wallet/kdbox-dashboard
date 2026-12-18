@@ -9,7 +9,10 @@
 - The script is downloaded from Mining Degen's gist at one fixed revision and checked against a SHA-256 hash
   before it goes anywhere near a miner. It is not shipped in this repository.
 - With the SSH password left blank, Convert tries the two factory passwords reported for old KD Box firmware.
-- A box that is already converted is added to the dashboard without being touched.
+- Stock firmware 2.2.1 keeps SSH switched off. When SSH doesn't answer, Convert signs in to the miner's own
+  page and starts it, then writes a small boot file on the miner that keeps SSH on after every restart.
+- A box that is already converted keeps its mining setup: Convert only checks its SSH access and adds it if
+  it is missing. Running it again repairs a box that went unreachable after a power cut.
 - The running dashboard notices a miner added by `convert` within ten seconds, with no restart.
 
 ## 0.3.0

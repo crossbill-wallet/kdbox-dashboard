@@ -71,21 +71,28 @@ python3 kdbox_dashboard.py convert
 It asks for the miner's IP address, its root SSH password, and your pool's host, port and worker. Then it:
 
 1. Signs in over SSH. With the password left blank it tries the two factory passwords reported for this
-   firmware, `192837465` and then `!@#$%123`.
+   firmware, `192837465` and then `!@#$%123`. If SSH doesn't answer, it signs in to the miner's own page
+   (password `123456789` unless you give another) and asks it to start SSH: stock firmware 2.2.1 has SSH
+   but keeps it switched off.
 2. Checks that the box is an original KD Box with the stock miner tools, and stops there if not.
 3. Downloads `kd-video800.sh` from Mining Degen's gist, at the one revision this version was tested with, and
    checks it against a SHA-256 hash. A script that differs is never sent to a miner.
 4. Copies it to `/mnt/config` on the miner, checks it arrived whole, and runs its `install` with your pool
    settings. The script starts BLAKE2b mining and sets itself to start again after a reboot.
-5. Adds the miner to the dashboard.
+5. Writes one small boot file, `/etc/init.d/S98crossbillssh`, that keeps the miner's SSH server running
+   after every restart. Without it a 2.2.1 box keeps mining after a power cut but drops off the dashboard.
+6. Adds the miner to the dashboard.
 
-A box that is already converted is only added: its script and pool settings are left alone.
+A box that is already converted, on the dashboard or not, keeps its script and pool settings: Convert only
+checks its SSH access, writes the boot file, and adds it if it is missing. Run it again on such a box if it
+went unreachable after a power cut. A converted box freezes its own page about 90 seconds after it starts,
+so if its SSH is off, start Convert and then switch the miner off and on: Convert waits for the page.
 
 Before you run it:
 
 - **Original KD Box only.** Not the KD Box Pro or KD Box II.
-- **Old firmware with SSH open.** The script was written for firmware around 2.0.5 to 2.2.0. Newer firmware
-  locks SSH, and then this can't be used.
+- **Firmware 2.2.1 or older.** Tested on 2.2.1. Firmware 2.2.3 and later lock SSH for good, so do not
+  update the miner's firmware.
 - **Give the box a fixed IP address** (a DHCP reservation in your router), so it is still found after a reboot.
 - **Worker name:** most BLAKE2b pools and a Datum gateway want your payout address, a dot, and a label, with no
   spaces: `bc1q...xyz.KDbox1`.
