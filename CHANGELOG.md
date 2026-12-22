@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.1
+
+- **Change a converted box's pool.** Running Convert on a box that is already converted, with pool details
+  that differ from the ones it has saved, updates them with the script's own commands and restarts mining.
+  The same details change nothing, as before.
+- **A wrong pool is caught.** After starting the miner, Convert asks it whether the pool accepted the
+  connection, and reports a refused address or port in plain words.
+- **Firmware 2.2.3 and 2.2.4.** Convert recognises them and gives the steps for going back to 2.2.1 with
+  Goldshell's own firmware file, which was tested from 2.2.4.
+
 ## 0.4.0
 
 - **Convert a KD Box.** `python3 kdbox_dashboard.py convert`, and the Convert a KD Box action on StartOS, set

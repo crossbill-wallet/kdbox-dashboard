@@ -83,16 +83,19 @@ It asks for the miner's IP address, its root SSH password, and your pool's host,
    after every restart. Without it a 2.2.1 box keeps mining after a power cut but drops off the dashboard.
 6. Adds the miner to the dashboard.
 
-A box that is already converted, on the dashboard or not, keeps its script and pool settings: Convert only
-checks its SSH access, writes the boot file, and adds it if it is missing. Run it again on such a box if it
+A box that is already converted, on the dashboard or not, keeps its script. Given the same pool details as
+it has saved, Convert only checks its SSH access, writes the boot file, and adds it if it is missing. Given
+different pool details, it changes the pool with the script's own stop, install and resume, and restarts
+mining. After every start it asks the miner whether the pool accepted the connection, and says so if not. Run it again on such a box if it
 went unreachable after a power cut. A converted box freezes its own page about 90 seconds after it starts,
 so if its SSH is off, start Convert and then switch the miner off and on: Convert waits for the page.
 
 Before you run it:
 
 - **Original KD Box only.** Not the KD Box Pro or KD Box II.
-- **Firmware 2.2.1 or older.** Tested on 2.2.1. Firmware 2.2.3 and later lock SSH for good, so do not
-  update the miner's firmware.
+- **Firmware 2.2.1 or older.** Tested on 2.2.1. Firmware 2.2.3 and later lock SSH, so do not update the
+  miner's firmware. A box already on 2.2.3 or 2.2.4 can be put back on 2.2.1 through its own Update page
+  with Goldshell's `firmware-Goldshell-KDBox-2.2.1.cpb` (tested from 2.2.4); Convert gives the steps.
 - **Give the box a fixed IP address** (a DHCP reservation in your router), so it is still found after a reboot.
 - **Worker name:** most BLAKE2b pools and a Datum gateway want your payout address, a dot, and a label, with no
   spaces: `bc1q...xyz.KDbox1`.
