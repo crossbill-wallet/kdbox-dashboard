@@ -69,7 +69,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 
 ARGS = sys.argv[1:]
 DEMO = "--demo" in ARGS
@@ -737,8 +737,72 @@ PROBE_CMD = (
     "[ -x /usr/bin/intminer ] && [ -x {rpc} ] && echo TOOLS; "
     "[ -s {d}/kd-video800.sh ] && [ -s {d}/kd-video800.json ] && echo CONVERTED; "
     "{{ pidof xminerd || pidof minerd; }} >/dev/null 2>&1 && echo STOCK; "
+    "echo @@CFG; cat {d}/kd-video800.json 2>/dev/null; echo; "
     "echo @@END"
 ).format(rpc=RPC, d=D)
+# Changes the pool of a converted box with the script's own commands: stop,
+# install (which rewrites its settings from the four answers on stdin, and
+# cannot start while stopped), then resume.
+REPOOL_CMD = (
+    # The script's watchdog looks every 5 seconds: give the old one time to see
+    # the stop and leave, or it would record a fault after the restart.
+    "sh {d}/kd-video800.sh stop >/dev/null 2>&1; sleep 8; rm -f {d}/kd-video800.fault; "
+    "sh {d}/kd-video800.sh install >/dev/null 2>&1; rm -f {d}/kd-video800.fault; "
+    "sh {d}/kd-video800.sh resume 2>&1; echo @@END"
+).format(d=D)
+POOL_CHECK_CMD = (
+    "echo @@PID; pidof intminer; echo @@POOLS; {rpc} pools 127.0.0.1 4028 2>&1; echo @@END"
+).format(rpc=RPC)
+FIRMWARE_221_URL = ("https://github.com/goldshellminer/firmware/blob/master/KDA-Miner/Goldshell-KDBox/"
+                    "firmware-Goldshell-KDBox-2.2.1.cpb")
+FIRMWARE_221_SHA256 = "5984af95c4434f2b20987548560263eb0b361674309e541f881551dcca55e87d"
+DOWNGRADE_HELP = (
+    "Firmware 2.2.3 and 2.2.4 keep SSH locked, but the miner can be put back on 2.2.1: download "
+    "firmware-Goldshell-KDBox-2.2.1.cpb from Goldshell (%s), open the miner's own page, unlock it, go to "
+    "System, then Update, choose that file and press Update. Do not cut its power while it updates. When its "
+    "page shows firmware 2.2.1, run this action again." % FIRMWARE_221_URL)
+
+
+def saved_pool(probe):
+    """The pool a converted box has saved, read from the probe output: (host, port, worker, password) or None."""
+    try:
+        text = probe.split("@@CFG", 1)[1].split("@@END", 1)[0]
+        pool = json.loads(text)["pools"][0]
+        host, _, port = str(pool["url"]).split("://", 1)[-1].rpartition(":")
+        return host, int(port), str(pool.get("user", "")), str(pool.get("pass", ""))
+    except (IndexError, KeyError, TypeError, ValueError):
+        return None
+
+
+def pool_answers(m, wait=75):
+    """After a start, asks the miner whether its pool took the connection: "alive", "dead" or "unknown".
+
+    The miner program gives up and exits when no pool answers, which can take a minute.
+    """
+    began = time.time()
+    seen_dead = False
+    while True:
+        time.sleep(5)
+        ok, out, _ = run_ssh(m, POOL_CHECK_CMD)
+        age = time.time() - began
+        if ok:
+            pid, _, pools = out.partition("@@POOLS")
+            low = pools.lower()
+            if not pid.replace("@@PID", "").strip():
+                return "dead"            # the miner program gave up
+            seen_dead = bool(re.search(r"status\W+dead", low))
+            # A pool reads as alive before its first try, so only believe it after a while.
+            if age >= 15 and re.search(r"status\W+alive", low):
+                return "alive"
+        if age >= wait:
+            return "dead" if seen_dead else "unknown"
+
+
+def firmware_tuple(text):
+    try:
+        return tuple(int(x) for x in str(text).strip().split(".")[:3])
+    except ValueError:
+        return ()
 COPY_CMD = (
     "mkdir -p {d} && cat > {d}/kd-video800.sh.new && "
     "[ \"$(tail -n 1 {d}/kd-video800.sh.new)\" = '# KD800_COMPLETE' ] && "
@@ -813,6 +877,9 @@ def open_ssh_by_page(m, web_password, wait=75):
     if "kdbox" not in model.lower().replace("-", "").replace(" ", "") or "pro" in model.lower() or "ii" in model.lower():
         return ("The miner at %s says it is a %s. Only the original KD Box can be converted. Nothing was changed."
                 % (m["host"], model or "different model"))
+    if firmware_tuple(info.get("firmware")) >= (2, 2, 3):
+        return ("This KD Box is on firmware %s, and SSH is switched off. %s Nothing was changed."
+                % (info.get("firmware"), DOWNGRADE_HELP))
     password = web_password or FACTORY_WEB_PASSWORD
     sealed = aes128_cbc_zero(b"!" * 16, password.encode()).hex()
     token = None
@@ -841,8 +908,8 @@ def open_ssh_by_page(m, web_password, wait=75):
         if port_open(m["host"], m.get("port", 22)):
             return None
         time.sleep(2)
-    return ("The miner's page (firmware %s) took the request, but SSH did not start. Firmware 2.2.3 and later lock "
-            "SSH for good; this works on 2.2.1 and older. Nothing was changed." % info.get("firmware", "?"))
+    return ("The miner's page (firmware %s) took the request, but SSH did not start. %s Nothing was changed."
+            % (info.get("firmware", "?"), DOWNGRADE_HELP))
 
 
 def script_from_gist(text):
@@ -1016,12 +1083,37 @@ def convert_kdbox(body):
                      "after a power cut, run this action again")
         return False
 
+    answers = "%s\n%d\n%s\n%s\n" % (pool["pool_host"], pool["pool_port"], pool["worker"], pool["pool_pass"])
+    wanted = (pool["pool_host"], pool["pool_port"], pool["worker"], pool["pool_pass"])
+    pool_text = "stratum+tcp://%s:%d, worker %s" % wanted[:3]
+    bad_pool = ("its pool at %s:%d did not accept the miner's connection, so it is not mining. Check the pool "
+                "address and port (for a Datum gateway, its stratum port and not its web page's port), then run "
+                "this action again with the right details: it updates the pool." % wanted[:2])
+
     if "CONVERTED" in flags:
-        steps.append("Already converted: its script and pool settings were left as they are")
+        saved = saved_pool(probe)
+        if saved is None or saved == wanted:
+            steps.append("Already converted: its script and pool settings were left as they are")
+            keep_ssh()
+            add()
+            return done(True, "%s was already converted, so its mining setup was not touched. It is on the "
+                        "dashboard, and its SSH access was checked." % m["name"])
+        # Converted, but with other pool details than the ones given: change them.
         keep_ssh()
         add()
-        return done(True, "%s was already converted, so its mining setup was not touched. It is on the dashboard, "
-                    "and its SSH access was checked." % m["name"])
+        ok, out, err = run_ssh(m, REPOOL_CMD, timeout=90, stdin_data=answers)
+        _, again, _ = run_ssh(m, PROBE_CMD)
+        if saved_pool(again) != wanted:
+            return done(False, "The pool on %s could not be changed (%s). Its card on the dashboard shows its state."
+                        % (m["name"], (out.replace("@@END", "").strip().splitlines() or [err or "no answer"])[-1]))
+        steps.append("Pool changed from stratum+tcp://%s:%d, worker %s" % saved[:3])
+        steps.append("to %s" % pool_text)
+        state = pool_answers(m)
+        if state == "dead":
+            return done(False, "%s has the new pool saved, but %s" % (m["name"], bad_pool))
+        steps.append("Mining restarted" + (", and the pool accepted the connection" if state == "alive" else
+                                           ": the pool has not answered yet, so watch its card"))
+        return done(True, "%s now mines to %s. Hashrate takes about two minutes to show." % (m["name"], pool_text))
     if "STOCK" not in flags:
         if not known:
             forget_key(m)
@@ -1042,7 +1134,6 @@ def convert_kdbox(body):
                     "is unchanged. %s" % (err or "Run this again."))
     steps.append("Copied the script to %s on the miner" % D)
 
-    answers = "%s\n%d\n%s\n%s\n" % (pool["pool_host"], pool["pool_port"], pool["worker"], pool["pool_pass"])
     ok, out, err = run_ssh(m, INSTALL_CMD, timeout=90, stdin_data=answers)
     said = out.replace("@@END", "").strip()
     launched = "800 clock launched" in said or "Miner already running" in said
@@ -1055,10 +1146,14 @@ def convert_kdbox(body):
         tail = fault or (said.splitlines()[-1] if said else err) or "no answer"
         return done(False, "The script was installed but the miner did not start: %s. It is on the dashboard, "
                     "where its card shows the state and has Resume and Clear fault." % tail)
-    steps.append("Ran its installer: pool stratum+tcp://%s:%d, worker %s" % (pool["pool_host"], pool["pool_port"], pool["worker"]))
-    steps.append("BLAKE2b mining started, and it will start again by itself after a reboot")
+    steps.append("Ran its installer: pool %s" % pool_text)
     keep_ssh()
     add()
+    state = pool_answers(m)
+    if state == "dead":
+        return done(False, "%s is converted and on the dashboard, but %s" % (m["name"], bad_pool))
+    steps.append("BLAKE2b mining started%s, and it will start again by itself after a reboot" % (
+        " and the pool accepted the connection" if state == "alive" else ""))
     return done(True, "%s is converted and mining. Hashrate takes about two minutes to show, and settles near "
                 "760 GH/s. Check its temperature on the dashboard for the first hour." % m["name"])
 
