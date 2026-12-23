@@ -69,7 +69,7 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 
 ARGS = sys.argv[1:]
 DEMO = "--demo" in ARGS
@@ -98,7 +98,24 @@ ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.png")
 
 D = "/mnt/config"
 RPC = "/usr/bin/intminer-rpc"
-STATUS_CMD = (
+# The script appends the miner program's output to its log and never trims it.
+# The log shares the miner's 30 MB system storage, which it fills in about a
+# week; after that nothing can be saved there, not even a safety stop. So every
+# read keeps the log short: past 1 MB, only its last 200 lines stay. The file is
+# rewritten in place, because the miner program holds it open.
+TRIM_LOG = (
+    "L={d}/kd-video800.log; "
+    "[ -f $L ] && [ \"$(wc -c < $L)\" -gt %d ] && "
+    "{{ tail -n 200 $L > $L.keep 2>/dev/null; cat $L.keep > $L 2>/dev/null; rm -f $L.keep; }}; "
+    "B={d}/kd-video800-boot.log; [ -f $B ] && [ \"$(wc -c < $B)\" -gt 65536 ] && : > $B; "
+).format(d=D)
+# Before Convert writes anything: trim the log whatever its size, clear a
+# half-written script, and report the free space in KB.
+MAKE_ROOM_CMD = TRIM_LOG % 65536 + (
+    "rm -f {d}/kd-video800.sh.new {d}/kd-video800.json.new; "
+    "echo @@FREE; df -k {d} 2>/dev/null | tail -n 1; echo @@END"
+).format(d=D)
+STATUS_CMD = TRIM_LOG % 1048576 + (
     "echo @@SUMMARY; {rpc} summary 127.0.0.1 4028 2>/dev/null; "
     "echo @@DEVS; {rpc} devs 127.0.0.1 4028 2>/dev/null; "
     "echo @@LOG; tail -n 12 {d}/kd-video800.log 2>/dev/null; "
@@ -1090,6 +1107,19 @@ def convert_kdbox(body):
                 "address and port (for a Datum gateway, its stratum port and not its web page's port), then run "
                 "this action again with the right details: it updates the pool." % wanted[:2])
 
+    def make_room():
+        """Frees the miner's storage of old log, and returns an error if there is still no room to write."""
+        ok, out, _ = run_ssh(m, MAKE_ROOM_CMD)
+        try:
+            free_kb = int(out.split("@@FREE", 1)[1].split()[3])
+        except (IndexError, ValueError):
+            return None   # could not read it: carry on, the writes are checked anyway
+        if free_kb < 200:
+            return ("The miner's storage is full (%d KB free), so nothing can be saved on it. Nothing was changed. "
+                    "Restart the miner and run this again; if it stays full, reload its firmware from its own "
+                    "Update page." % free_kb)
+        return None
+
     if "CONVERTED" in flags:
         saved = saved_pool(probe)
         if saved is None or saved == wanted:
@@ -1099,6 +1129,9 @@ def convert_kdbox(body):
             return done(True, "%s was already converted, so its mining setup was not touched. It is on the "
                         "dashboard, and its SSH access was checked." % m["name"])
         # Converted, but with other pool details than the ones given: change them.
+        problem = make_room()
+        if problem:
+            return done(False, problem)
         keep_ssh()
         add()
         ok, out, err = run_ssh(m, REPOOL_CMD, timeout=90, stdin_data=answers)
@@ -1120,6 +1153,11 @@ def convert_kdbox(body):
         return done(False, "The miner's stock controller isn't running, and the script needs it. Restart the "
                     "miner, wait two minutes, and run this again. Nothing was changed on the miner.")
 
+    problem = make_room()
+    if problem:
+        if not known:
+            forget_key(m)
+        return done(False, problem)
     script, err = fetch_script()
     if err:
         if not known:

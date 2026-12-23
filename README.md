@@ -45,7 +45,9 @@ queries the script uses, and shows:
 - Stop, Resume, and Clear fault and restart buttons
 - Totals across every miner: total hashrate, miners mining, accepted shares, hottest chip
 
-It changes nothing on a miner except through those three buttons, which run the script's own `stop` and
+The script never trims its own log, which would fill the miner's small system storage in about a week, so
+each read also cuts `/mnt/config/kd-video800.log` back to its last 200 lines once it passes 1 MB. Apart from
+that, it changes nothing on a miner except through those three buttons, which run the script's own `stop` and
 `resume` commands, and through Convert, described below, when you run it.
 
 ## Compatibility

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.2
+
+- **The script's log no longer fills the miner.** `kd-video800.sh` appends the miner program's output to
+  `/mnt/config/kd-video800.log` and never trims it. That log shares the miner's 30 MB system storage and
+  fills it in about a week, after which nothing can be saved on the miner: a pool change leaves an empty
+  settings file, and a safety stop cannot be recorded. The dashboard now trims the log to its last 200 lines
+  whenever it passes 1 MB, as part of its normal read of each converted miner.
+- Convert trims the log and checks for free space before it writes anything, and stops with a plain message
+  if the storage is still full.
+
 ## 0.4.1
 
 - **Change a converted box's pool.** Running Convert on a box that is already converted, with pool details
